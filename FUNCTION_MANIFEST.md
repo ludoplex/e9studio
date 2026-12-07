@@ -6,7 +6,7 @@ Deterministic index of named declarations (C/C++, shell, Python, JavaScript) in 
 
 Indexed directories: 18
 Indexed source files: 151
-Indexed named declarations: 2611
+Indexed named declarations: 2614
 
 ## Coverage Rules
 
@@ -20,7 +20,7 @@ Indexed named declarations: 2611
 - [`examples/plugins`](./examples/plugins/FUNCTION_SUBMANIFEST.md): 1 source files, 5 named declarations.
 - [`gen/domain`](./gen/domain/FUNCTION_SUBMANIFEST.md): 2 source files, 24 named declarations.
 - [`ide-plugins/vscode/src`](./ide-plugins/vscode/src/FUNCTION_SUBMANIFEST.md): 1 source files, 11 named declarations.
-- [`src/e9patch`](./src/e9patch/FUNCTION_SUBMANIFEST.md): 38 source files, 386 named declarations.
+- [`src/e9patch`](./src/e9patch/FUNCTION_SUBMANIFEST.md): 38 source files, 387 named declarations.
 - [`src/e9patch/analysis`](./src/e9patch/analysis/FUNCTION_SUBMANIFEST.md): 20 source files, 593 named declarations.
 - [`src/e9patch/ide`](./src/e9patch/ide/FUNCTION_SUBMANIFEST.md): 4 source files, 69 named declarations.
 - [`src/e9patch/platform`](./src/e9patch/platform/FUNCTION_SUBMANIFEST.md): 5 source files, 125 named declarations.
@@ -32,5 +32,5 @@ Indexed named declarations: 2611
 - [`src/e9tool`](./src/e9tool/FUNCTION_SUBMANIFEST.md): 23 source files, 344 named declarations.
 - [`test/livereload`](./test/livereload/FUNCTION_SUBMANIFEST.md): 4 source files, 35 named declarations.
 - [`test/regtest`](./test/regtest/FUNCTION_SUBMANIFEST.md): 8 source files, 115 named declarations.
-- [`test/unit`](./test/unit/FUNCTION_SUBMANIFEST.md): 4 source files, 40 named declarations.
+- [`test/unit`](./test/unit/FUNCTION_SUBMANIFEST.md): 4 source files, 42 named declarations.
 - [`tool`](./tool/FUNCTION_SUBMANIFEST.md): 1 source files, 2 named declarations.

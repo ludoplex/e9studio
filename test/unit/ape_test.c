@@ -491,6 +491,83 @@ TEST(ape, zip_is_located_and_listed)
     EXPECT_TRUE(e9_ape_zipos_list(syn, end, &info, &count) == NULL);
 }
 
+/*
+ * Write a one-entry ZIP at `at` whose central directory record uses the
+ * ZIP64 form: the 32-bit sizes and local header offset hold 0xFFFFFFFF and
+ * the real values are in the ZIP64 extra field. `extra_len` is the length
+ * that the extra field declares for its data (24 when it is complete).
+ */
+static size_t syn_zip64(size_t at, const char *name, uint16_t extra_len)
+{
+    size_t n = strlen(name), pos = at;
+    memcpy(syn + pos, "PK\003\004", 4);              /* local file header */
+    wr16(syn + pos + 26, (uint16_t)n);
+    memcpy(syn + pos + 30, name, n);
+    pos += 30 + n;
+    size_t cd = pos;
+    memcpy(syn + pos, "PK\001\002", 4);              /* central directory record */
+    wr32(syn + pos + 20, 0xffffffffu);               /* compressed size: see ZIP64 */
+    wr32(syn + pos + 24, 0xffffffffu);               /* uncompressed size: see ZIP64 */
+    wr16(syn + pos + 28, (uint16_t)n);
+    wr16(syn + pos + 30, 4 + 24);                    /* extra field length */
+    wr32(syn + pos + 42, 0xffffffffu);               /* local header offset: see ZIP64 */
+    memcpy(syn + pos + 46, name, n);
+    uint8_t *x = syn + pos + 46 + n;
+    wr16(x, 0x0001);                                 /* ZIP64 extended information */
+    wr16(x + 2, extra_len);
+    wr64(x + 4, 0x123456789ull);                     /* uncompressed size */
+    wr64(x + 12, 0x23456789aull);                    /* compressed size */
+    wr64(x + 20, at);                                /* local header offset */
+    pos += 46 + n + 4 + 24;
+    memcpy(syn + pos, "PK\005\006", 4);              /* end of central directory */
+    wr16(syn + pos + 8, 1);
+    wr16(syn + pos + 10, 1);
+    wr32(syn + pos + 12, (uint32_t)(pos - cd));
+    wr32(syn + pos + 16, (uint32_t)cd);
+    return pos + 22;
+}
+
+TEST(ape, zip64_record_gives_the_real_local_header_offset)
+{
+    E9_APEInfo info;
+    static const uint8_t four[4] = {1, 2, 3, 4};
+
+    syn_fat("jartsr='");
+    size_t end = syn_zip64(0x5000, "big.bin", 24);
+    ASSERT_EQ(0, e9_ape_parse(syn, end, &info));
+    /* the protected range starts at the local header, not at the directory */
+    EXPECT_EQ(0x5000, info.zipos_start);
+    EXPECT_TRUE(info.zipos_central_dir > 0x5000);
+    EXPECT_EQ(-1, e9_ape_patch_offset(syn, end, &info, 0x5000, four, 4));
+    EXPECT_EQ(-1, e9_ape_patch_offset(syn, end, &info, 0x5000 + 30, four, 4));
+
+    size_t count = 0;
+    E9_ZipOSEntry *list = e9_ape_zipos_list(syn, end, &info, &count);
+    ASSERT_TRUE(list != NULL);
+    ASSERT_EQ(1, count);
+    EXPECT_STREQ("big.bin", list[0].name);
+    EXPECT_EQ(0x5000, list[0].local_header_offset);
+    EXPECT_EQ(0x123456789ull, list[0].uncompressed_size);
+    EXPECT_EQ(0x23456789aull, list[0].compressed_size);
+    e9_ape_zipos_free_list(list, count);
+
+    /* a ZIP64 field that declares more data than the record's extra area holds is not read */
+    syn_fat("jartsr='");
+    end = syn_zip64(0x5000, "big.bin", 200);
+    ASSERT_EQ(0, e9_ape_parse(syn, end, &info));
+    EXPECT_EQ(info.zipos_central_dir, info.zipos_start);
+    list = e9_ape_zipos_list(syn, end, &info, &count);
+    ASSERT_TRUE(list != NULL);
+    EXPECT_EQ(0xffffffffu, list[0].local_header_offset);
+    e9_ape_zipos_free_list(list, count);
+
+    /* a ZIP64 field with room for the two sizes only: the offset stays unknown */
+    syn_fat("jartsr='");
+    end = syn_zip64(0x5000, "big.bin", 16);
+    ASSERT_EQ(0, e9_ape_parse(syn, end, &info));
+    EXPECT_EQ(info.zipos_central_dir, info.zipos_start);
+}
+
 /* ── patching ────────────────────────────────────────────────────────── */
 
 TEST(ape, patch_checks_ranges_and_the_zip)

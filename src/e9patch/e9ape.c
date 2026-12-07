@@ -84,6 +84,8 @@
 #define ZIP_CENTRAL_SIZE    46
 #define ZIP64_LOCATOR_SIZE  20
 #define ZIP64_END_SIZE      56
+#define ZIP64_EXTRA_ID      0x0001      /* "ZIP64 extended information" extra field */
+#define ZIP32_SENTINEL      0xFFFFFFFFu /* "the real value is in the ZIP64 extra field" */
 
 /* ═══════════════════════════════════════════════════════════════════════
  * Checked little-endian access
@@ -472,6 +474,60 @@ static size_t cdir_record_len(const uint8_t *data, uint64_t pos, uint64_t end)
     return len;
 }
 
+/* Sizes and local header offset of one central directory record */
+typedef struct {
+    uint64_t compressed;
+    uint64_t uncompressed;
+    uint64_t local;
+} CdirEntry;
+
+/*
+ * Read the sizes and the local header offset of the complete record `r`
+ * (cdir_record_len() accepted it). A 32-bit field that holds 0xFFFFFFFF
+ * has its real value in the ZIP64 extra field, which stores only the
+ * values that overflowed, in this order: uncompressed size, compressed
+ * size, local header offset. A value whose ZIP64 field is missing stays
+ * 0xFFFFFFFF.
+ */
+static void cdir_entry(const uint8_t *r, CdirEntry *e)
+{
+    e->compressed = rd32(r + 20);
+    e->uncompressed = rd32(r + 24);
+    e->local = rd32(r + 42);
+
+    const uint8_t *x = r + ZIP_CENTRAL_SIZE + rd16(r + 28);
+    size_t left = rd16(r + 30);
+    while (left >= 4)
+    {
+        uint16_t id = rd16(x);
+        size_t len = rd16(x + 2);
+        x += 4;
+        left -= 4;
+        if (len > left)
+            return;
+        if (id == ZIP64_EXTRA_ID)
+        {
+            if (e->uncompressed == ZIP32_SENTINEL && len >= 8)
+            {
+                e->uncompressed = rd64(x);
+                x += 8;
+                len -= 8;
+            }
+            if (e->compressed == ZIP32_SENTINEL && len >= 8)
+            {
+                e->compressed = rd64(x);
+                x += 8;
+                len -= 8;
+            }
+            if (e->local == ZIP32_SENTINEL && len >= 8)
+                e->local = rd64(x);
+            return;
+        }
+        x += len;
+        left -= len;
+    }
+}
+
 /*
  * Find the ZIP that ZipOS reads: the last end-of-central-directory record
  * in the file, with its ZIP64 form when a ZIP64 locator precedes it.
@@ -517,10 +573,11 @@ static void parse_zipos(const uint8_t *data, size_t size, E9_APEInfo *info)
         uint64_t cd_end = cd_off + cd_size;
         for (size_t len; (len = cdir_record_len(data, pos, cd_end)) != 0; pos += len)
         {
-            uint64_t local = rd32(data + pos + 42);
-            if (local < start && in_file(size, local, 4) &&
-                memcmp(data + local, ZIP_LOCAL_MAGIC, 4) == 0)
-                start = local;
+            CdirEntry e;
+            cdir_entry(data + pos, &e);
+            if (e.local < start && in_file(size, e.local, 4) &&
+                memcmp(data + e.local, ZIP_LOCAL_MAGIC, 4) == 0)
+                start = e.local;
         }
 
         info->zipos_start = (off_t)start;
@@ -789,9 +846,11 @@ E9_ZipOSEntry *e9_ape_zipos_list(const uint8_t *data, size_t size,
 
         entries[i].compression = rd16(r + 10);
         entries[i].crc32 = rd32(r + 16);
-        entries[i].compressed_size = rd32(r + 20);
-        entries[i].uncompressed_size = rd32(r + 24);
-        entries[i].local_header_offset = (off_t)rd32(r + 42);
+        CdirEntry e;
+        cdir_entry(r, &e);
+        entries[i].compressed_size = (size_t)e.compressed;
+        entries[i].uncompressed_size = (size_t)e.uncompressed;
+        entries[i].local_header_offset = (off_t)e.local;
         entries[i].name = (char *)malloc((size_t)name_len + 1);
         if (entries[i].name == NULL)
         {

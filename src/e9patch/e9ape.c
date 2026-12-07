@@ -1,41 +1,33 @@
 /*
  * e9ape.c
- * APE (Actually Portable Executable) Binary Rewriting Implementation
+ * APE (Actually Portable Executable) parsing and same-size patching
  * ═══════════════════════════════════════════════════════════════════════
  *
- * Based on RE analysis of actual APE binary (cosmocc output, 2026-02-28)
+ * See e9ape.h for the file layout. The rules that this file implements
+ * come from the APE specification (ape/specification.md in
+ * jart/cosmopolitan) and from the checks of its loader (ape/loader.c):
  *
- * KEY FINDINGS FROM RE ANALYSIS:
+ *   - An APE starts with "MZqFpD='", "jartsr='" or "APEDBG='".
+ *   - Each ELF header is the body of a shell statement  printf '...'
+ *     in the first 8192 bytes. The body is plain ASCII plus octal escapes
+ *     of one to three digits. More than one statement can be there, one
+ *     for each CPU architecture, so e_machine of the decoded header must
+ *     be examined.
+ *   - A decoded header is accepted when it has the ELF magic, is 64-bit
+ *     little-endian, is ET_EXEC or ET_DYN, and e_phentsize is the size of
+ *     Elf64_Phdr. Its program headers are read from e_phoff in the file.
+ *   - The x86-64 Mach-O header is found through the arguments of
+ *     dd ... bs=B skip=S count=C  in the shell script.
  *
- *   APE has NO x86-64 ELF header embedded!
- *
- *   Actual structure of hello.ape (409KB):
- *     0x00000 - MZ header "MZqFpD" + shell script bootstrap (heredoc)
- *     0x10A58 - PE header (e_lfanew at 0x3C points here)
- *     0x10AF0 - PE section table (3 sections)
- *     0x11000 - .text section (code, file_offset == RVA)
- *     0x2F000 - .rdata section
- *     0x35000 - .data section
- *     0x3C000 - ARM64 ELF (for aarch64, NOT for x86-64!)
- *     EOF-256 - ZipOS (.cosmo, .symtab.amd64, .symtab.arm64)
- *
- *   On Linux x86-64:
- *     - Kernel sees "#!/bin/sh" shell script (or #!/ equivalent)
- *     - Shell executes bootstrap which either:
- *       a) Uses `ape` loader from PATH
- *       b) Extracts loader to $TMPDIR/.ape-X.XX
- *       c) With --assimilate, writes ELF header in-place
- *
- *   For patching:
- *     - Use PE sections as ground truth (file_offset == RVA in APE)
- *     - No ELF program headers to parse for x86-64
- *     - Patch file offsets directly via PE section mapping
+ * Every read of the input goes through rd16 / rd32 / rd64 after a range
+ * check, so a truncated or hostile file cannot cause a read outside the
+ * buffer, and the code does not depend on alignment or host byte order.
  *
  * Copyright (C) 2024 E9Patch Contributors
  * License: GPLv3+
  */
 
-/* Cosmopolitan extensions (ShowCrashReports, GetProgramExecutableName, IsWindows...) */
+/* Cosmopolitan extensions (GetProgramExecutableName) */
 #if defined(__COSMOPOLITAN__) && !defined(_COSMO_SOURCE)
 #define _COSMO_SOURCE
 #endif
@@ -45,12 +37,8 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
-#include <errno.h>
 
-#include <fcntl.h>
 #include <unistd.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>          /* GetProgramExecutableName() */
@@ -60,177 +48,488 @@
 
 #include "e9ape.h"
 
-/*
- * APE Magic signatures
- */
-#define APE_MAGIC_COSMO     "MZqFpD"
-#define APE_MAGIC_SHELL     "#!"
-#define PE_SIGNATURE        "PE\0\0"
-#define ELF_MAGIC           "\x7f" "ELF"   /* split: "\x7fE" would parse as one out-of-range escape */
-#define ZIP_LOCAL_MAGIC     "PK\x03\x04"
-#define ZIP_CENTRAL_MAGIC   "PK\x01\x02"
-#define ZIP_END_MAGIC       "PK\x05\x06"
+/* ═══════════════════════════════════════════════════════════════════════
+ * Format constants
+ * ═══════════════════════════════════════════════════════════════════════ */
 
+#define ELF_MAGIC           "\177ELF"
+#define ELF_EHDR_SIZE       64          /* sizeof(Elf64_Ehdr) */
+#define ELF_PHDR_SIZE       56          /* sizeof(Elf64_Phdr) */
+#define ELF_MAX_PHNUM       64
+#define ELF_CLASS64         2
+#define ELF_DATA2LSB        1
+#define ELF_ET_EXEC         2
+#define ELF_ET_DYN          3
+#define ELF_PT_LOAD         1
+#define ELF_EM_X86_64       62
+#define ELF_EM_AARCH64      183
+
+#define PE_SIGNATURE        "PE\0\0"
+#define PE_COFF_SIZE        20
+#define PE_SECTION_SIZE     40
+#define PE_OPT_MAGIC_PE32P  0x20B
+#define PE_OPT_MIN_SIZE     60          /* through SizeOfImage */
 #define PE_MACHINE_AMD64    0x8664
 #define PE_MACHINE_ARM64    0xAA64
-#define ELF_MACHINE_X86_64  0x3E
-#define ELF_MACHINE_AARCH64 0xB7
 
-/*
- * PE structures (from RE analysis)
- */
-typedef struct {
-    uint16_t Machine;
-    uint16_t NumberOfSections;
-    uint32_t TimeDateStamp;
-    uint32_t PointerToSymbolTable;
-    uint32_t NumberOfSymbols;
-    uint16_t SizeOfOptionalHeader;
-    uint16_t Characteristics;
-} PE_FILE_HEADER;
+#define MACHO_MAGIC_64      "\xcf\xfa\xed\xfe"
+#define MACHO_HEADER_SIZE   32          /* sizeof(struct mach_header_64) */
 
-typedef struct {
-    uint16_t Magic;
-    uint8_t  MajorLinkerVersion;
-    uint8_t  MinorLinkerVersion;
-    uint32_t SizeOfCode;
-    uint32_t SizeOfInitializedData;
-    uint32_t SizeOfUninitializedData;
-    uint32_t AddressOfEntryPoint;
-    uint32_t BaseOfCode;
-    uint64_t ImageBase;
-    uint32_t SectionAlignment;
-    uint32_t FileAlignment;
-    uint16_t MajorOSVersion;
-    uint16_t MinorOSVersion;
-    uint16_t MajorImageVersion;
-    uint16_t MinorImageVersion;
-    uint16_t MajorSubsystemVersion;
-    uint16_t MinorSubsystemVersion;
-    uint32_t Win32VersionValue;
-    uint32_t SizeOfImage;
-    uint32_t SizeOfHeaders;
-    uint32_t CheckSum;
-    uint16_t Subsystem;
-    uint16_t DllCharacteristics;
-    uint64_t SizeOfStackReserve;
-    uint64_t SizeOfStackCommit;
-    uint64_t SizeOfHeapReserve;
-    uint64_t SizeOfHeapCommit;
-    uint32_t LoaderFlags;
-    uint32_t NumberOfRvaAndSizes;
-} PE_OPTIONAL_HEADER64;
+#define ZIP_LOCAL_MAGIC     "PK\003\004"
+#define ZIP_CENTRAL_MAGIC   "PK\001\002"
+#define ZIP_END_MAGIC       "PK\005\006"
+#define ZIP64_LOCATOR_MAGIC "PK\006\007"
+#define ZIP64_END_MAGIC     "PK\006\006"
+#define ZIP_END_SIZE        22
+#define ZIP_CENTRAL_SIZE    46
+#define ZIP64_LOCATOR_SIZE  20
+#define ZIP64_END_SIZE      56
 
-typedef struct {
-    char     Name[8];
-    uint32_t VirtualSize;
-    uint32_t VirtualAddress;
-    uint32_t SizeOfRawData;
-    uint32_t PointerToRawData;
-    uint32_t PointerToRelocations;
-    uint32_t PointerToLinenumbers;
-    uint16_t NumberOfRelocations;
-    uint16_t NumberOfLinenumbers;
-    uint32_t Characteristics;
-} PE_SECTION_HEADER;
+/* ═══════════════════════════════════════════════════════════════════════
+ * Checked little-endian access
+ * ═══════════════════════════════════════════════════════════════════════ */
 
-/*
- * Internal APE info structure
- */
-typedef struct {
-    /* File info */
-    size_t file_size;
-    bool is_cosmopolitan;
+static uint16_t rd16(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
 
-    /* MZ/PE location */
-    off_t mz_offset;           /* Always 0 for APE */
-    off_t pe_header_offset;    /* From e_lfanew at 0x3C */
+static uint32_t rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
 
-    /* Shell bootstrap */
-    off_t shell_start;
-    off_t shell_end;
-    char heredoc_marker[32];
+static uint64_t rd64(const uint8_t *p)
+{
+    return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32);
+}
 
-    /* PE structure (PRIMARY for x86-64 patching) */
-    PE_FILE_HEADER *pe_file_hdr;
-    PE_OPTIONAL_HEADER64 *pe_opt_hdr;
-    PE_SECTION_HEADER *pe_sections;
-    uint16_t pe_num_sections;
-    uint64_t pe_image_base;
-    uint32_t pe_entry_rva;
-
-    /* Section cache */
-    off_t text_offset;
-    uint32_t text_rva;
-    size_t text_size;
-
-    off_t rdata_offset;
-    uint32_t rdata_rva;
-    size_t rdata_size;
-
-    off_t data_offset;
-    uint32_t data_rva;
-    size_t data_size;
-
-    /* Embedded ARM64 ELF (NOT x86-64!) */
-    bool has_arm64_elf;
-    off_t arm64_elf_offset;
-    size_t arm64_elf_size;
-
-    /* NOTE: x86-64 has NO ELF header in normal APE */
-    bool is_assimilated;       /* True if --assimilate was run */
-    off_t x86_elf_offset;      /* Only valid if assimilated */
-
-    /* ZipOS */
-    off_t zipos_start;
-    off_t zipos_central_dir;
-    off_t zipos_end;
-    uint32_t zipos_num_entries;
-
-    /* Patching config */
-    bool preserve_zipos;
-} APEInfo;
-
-/* ZipOS entry type is defined in e9ape.h as E9_ZipOSEntry */
+/* True when [off, off+len) is inside a buffer of `size` bytes; cannot overflow */
+static bool in_file(size_t size, uint64_t off, uint64_t len)
+{
+    return len <= size && off <= size - len;
+}
 
 /* ═══════════════════════════════════════════════════════════════════════
  * Detection
  * ═══════════════════════════════════════════════════════════════════════ */
 
+static E9_APEKind ape_kind(const uint8_t *data, size_t size)
+{
+    if (data == NULL || size < E9_APE_MAGIC_SIZE)
+        return E9_APE_KIND_NONE;
+    if (memcmp(data, E9_APE_MAGIC_MZ, E9_APE_MAGIC_SIZE) == 0)
+        return E9_APE_KIND_MZ;
+    if (memcmp(data, E9_APE_MAGIC_UNIX, E9_APE_MAGIC_SIZE) == 0)
+        return E9_APE_KIND_UNIX;
+    if (memcmp(data, E9_APE_MAGIC_DBG, E9_APE_MAGIC_SIZE) == 0)
+        return E9_APE_KIND_DBG;
+    return E9_APE_KIND_NONE;
+}
+
 bool e9_ape_detect(const uint8_t *data, size_t size)
 {
-    if (data == NULL || size < 64)
-        return false;
+    return ape_kind(data, size) != E9_APE_KIND_NONE;
+}
 
-    /* Check for Cosmopolitan APE magic "MZqFpD" */
-    if (memcmp(data, APE_MAGIC_COSMO, 6) == 0)
-        return true;
+int e9_ape_host_arch(void)
+{
+#if defined(__x86_64__)
+    return E9_APE_ARCH_AMD64;
+#elif defined(__aarch64__)
+    return E9_APE_ARCH_ARM64;
+#else
+    return -1;
+#endif
+}
 
-    /* Check for MZ header with PE signature */
-    if (data[0] == 'M' && data[1] == 'Z')
+/* ═══════════════════════════════════════════════════════════════════════
+ * ELF headers
+ * ═══════════════════════════════════════════════════════════════════════ */
+
+/*
+ * Validate one 64-byte ELF header and read its PT_LOAD program headers
+ * from the file. On success the view for the header's architecture is
+ * stored in *info and the architecture is returned. Returns -1 when the
+ * header is not usable; *info is then unchanged. The first usable header
+ * for an architecture wins, as in the reference loader.
+ */
+static int load_elf(const uint8_t *data, size_t size, const uint8_t *ehdr,
+                    off_t header_offset, E9_APEInfo *info)
+{
+    if (memcmp(ehdr, ELF_MAGIC, 4) != 0)
+        return -1;
+    if (ehdr[4] != ELF_CLASS64 || ehdr[5] != ELF_DATA2LSB)
+        return -1;
+
+    uint16_t type = rd16(ehdr + 16);
+    if (type != ELF_ET_EXEC && type != ELF_ET_DYN)
+        return -1;
+
+    int arch;
+    switch (rd16(ehdr + 18))
     {
-        if (size < 0x40)
-            return false;
+        case ELF_EM_X86_64:  arch = E9_APE_ARCH_AMD64; break;
+        case ELF_EM_AARCH64: arch = E9_APE_ARCH_ARM64; break;
+        default:             return -1;
+    }
+    if (info->elf[arch].present)
+        return -1;
 
-        uint32_t pe_offset = *(uint32_t *)(data + 0x3C);
-        if (pe_offset + 4 > size)
-            return false;
+    uint64_t phoff = rd64(ehdr + 32);
+    uint16_t phentsize = rd16(ehdr + 54);
+    uint16_t phnum = rd16(ehdr + 56);
+    if (phentsize != ELF_PHDR_SIZE || phnum == 0 || phnum > ELF_MAX_PHNUM)
+        return -1;
+    if (!in_file(size, phoff, (uint64_t)phnum * ELF_PHDR_SIZE))
+        return -1;
 
-        if (memcmp(data + pe_offset, PE_SIGNATURE, 4) == 0)
+    E9_APEElf elf;
+    memset(&elf, 0, sizeof(elf));
+    elf.present = true;
+    elf.header_offset = header_offset;
+    elf.osabi = ehdr[7];
+    elf.type = type;
+    elf.entry = rd64(ehdr + 24);
+    elf.phoff = phoff;
+    elf.phnum = phnum;
+
+    for (uint16_t i = 0; i < phnum; i++)
+    {
+        const uint8_t *ph = data + phoff + (size_t)i * ELF_PHDR_SIZE;
+        if (rd32(ph) != ELF_PT_LOAD)
+            continue;
+
+        E9_APESegment seg;
+        seg.flags = rd32(ph + 4);
+        seg.offset = rd64(ph + 8);
+        seg.vaddr = rd64(ph + 16);
+        seg.filesz = rd64(ph + 32);
+        seg.memsz = rd64(ph + 40);
+
+        if (seg.filesz > seg.memsz)
+            return -1;
+        if (seg.vaddr + seg.memsz < seg.vaddr)
+            return -1;
+        if (!in_file(size, seg.offset, seg.filesz))
+            return -1;
+        if (elf.num_segments == E9_APE_MAX_SEGMENTS)
+            return -1;
+        elf.segments[elf.num_segments++] = seg;
+    }
+    if (elf.num_segments == 0)
+        return -1;
+
+    info->elf[arch] = elf;
+    return arch;
+}
+
+/*
+ * Find each  printf '...'  statement in the first 8192 bytes, decode its
+ * body, and try it as an ELF header.
+ *
+ * Decoding is the algorithm of the specification: a backslash followed
+ * by one to three octal digits is one byte; every other character is
+ * itself. Only the first 64 decoded bytes are kept, which is the whole
+ * Elf64_Ehdr.
+ */
+static void scan_elf_headers(const uint8_t *data, size_t size, E9_APEInfo *info)
+{
+    static const char stmt[] = "printf '";
+    const size_t stmt_len = sizeof(stmt) - 1;
+    size_t window = size < E9_APE_HEADER_WINDOW ? size : E9_APE_HEADER_WINDOW;
+
+    for (size_t i = 0; i + stmt_len <= window; i++)
+    {
+        if (memcmp(data + i, stmt, stmt_len) != 0)
+            continue;
+
+        uint8_t ehdr[ELF_EHDR_SIZE];
+        size_t n = 0;
+        size_t j = i + stmt_len;
+
+        while (j < window && n < ELF_EHDR_SIZE)
         {
-            /* Has PE - check if it also has shell script (APE characteristic) */
-            /* Look for heredoc pattern after MZ header */
-            for (size_t i = 8; i < 64 && i < size - 2; i++)
+            unsigned c = data[j++];
+            if (c == '\'')
+                break;
+            if (c == '\\' && j < window && data[j] >= '0' && data[j] <= '7')
             {
-                if (data[i] == '<' && data[i+1] == '<')
-                    return true;  /* Heredoc found - this is APE */
+                c = 0;
+                for (int k = 0; k < 3 && j < window &&
+                                data[j] >= '0' && data[j] <= '7'; k++)
+                    c = c * 8 + (unsigned)(data[j++] - '0');
             }
-            /* Even without heredoc, MZ+PE is APE-like */
-            return true;
+            ehdr[n++] = (uint8_t)c;
         }
+
+        if (n == ELF_EHDR_SIZE)
+            (void)load_elf(data, size, ehdr, (off_t)(i + stmt_len), info);
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * PE header
+ * ═══════════════════════════════════════════════════════════════════════ */
+
+/*
+ * Read the PE headers and the section table. The PE view is stored only
+ * when every header and every section's file data is inside the file.
+ */
+static void parse_pe(const uint8_t *data, size_t size, E9_APEInfo *info)
+{
+    if (size < 0x40)
+        return;
+
+    uint64_t pe = rd32(data + 0x3C);
+    if (!in_file(size, pe, 4 + PE_COFF_SIZE))
+        return;
+    if (memcmp(data + pe, PE_SIGNATURE, 4) != 0)
+        return;
+
+    const uint8_t *coff = data + pe + 4;
+    uint16_t machine = rd16(coff);
+    uint16_t nsec = rd16(coff + 2);
+    uint16_t opt_size = rd16(coff + 16);
+    if (machine != PE_MACHINE_AMD64 && machine != PE_MACHINE_ARM64)
+        return;
+    if (nsec == 0 || nsec > E9_APE_MAX_SECTIONS)
+        return;
+
+    uint64_t opt = pe + 4 + PE_COFF_SIZE;
+    if (opt_size < PE_OPT_MIN_SIZE || !in_file(size, opt, opt_size))
+        return;
+    if (rd16(data + opt) != PE_OPT_MAGIC_PE32P)
+        return;
+
+    uint64_t table = opt + opt_size;
+    if (!in_file(size, table, (uint64_t)nsec * PE_SECTION_SIZE))
+        return;
+
+    E9_APESection sections[E9_APE_MAX_SECTIONS];
+    memset(sections, 0, sizeof(sections));
+    for (uint16_t i = 0; i < nsec; i++)
+    {
+        const uint8_t *s = data + table + (size_t)i * PE_SECTION_SIZE;
+        memcpy(sections[i].name, s, 8);
+        sections[i].name[8] = '\0';
+        sections[i].virtual_size = rd32(s + 8);
+        sections[i].rva = rd32(s + 12);
+        sections[i].raw_size = rd32(s + 16);
+        sections[i].raw_offset = rd32(s + 20);
+        sections[i].characteristics = rd32(s + 36);
+        if (sections[i].raw_size != 0 &&
+            !in_file(size, sections[i].raw_offset, sections[i].raw_size))
+            return;
     }
 
-    return false;
+    info->has_pe = true;
+    info->pe_offset = (off_t)pe;
+    info->pe_machine = machine;
+    info->pe_image_base = rd64(data + opt + 24);
+    info->pe_size = rd32(data + opt + 56);
+    info->pe_num_sections = nsec;
+    memcpy(info->sections, sections, sizeof(sections));
+}
+
+/* Bytes of a section that are both in the file and mapped */
+static uint32_t section_span(const E9_APESection *s)
+{
+    if (s->virtual_size != 0 && s->virtual_size < s->raw_size)
+        return s->virtual_size;
+    return s->raw_size;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * Mach-O header (x86-64)
+ * ═══════════════════════════════════════════════════════════════════════ */
+
+/*
+ * One dd argument value, as the specification's regular expression
+ * defines it: an optional quote with spaces, an optional "$((" with
+ * spaces, then decimal digits. Returns the index after the digits, or 0.
+ */
+static size_t dd_number(const uint8_t *p, size_t i, size_t end, uint64_t *out)
+{
+    if (i < end && (p[i] == '\'' || p[i] == '"'))
+    {
+        i++;
+        while (i < end && p[i] == ' ')
+            i++;
+    }
+    if (i + 3 <= end && memcmp(p + i, "$((", 3) == 0)
+    {
+        i += 3;
+        while (i < end && p[i] == ' ')
+            i++;
+    }
+
+    size_t start = i;
+    uint64_t v = 0;
+    while (i < end && p[i] >= '0' && p[i] <= '9')
+    {
+        if (v > (UINT64_MAX - 9) / 10)
+            return 0;
+        v = v * 10 + (uint64_t)(p[i] - '0');
+        i++;
+    }
+    if (i == start)
+        return 0;
+    *out = v;
+    return i;
+}
+
+/*
+ * What can follow a value before the next argument: an optional "))"
+ * with spaces, an optional quote with spaces, then one or more spaces,
+ * then the argument name. Returns the index after the name, or 0.
+ */
+static size_t dd_next(const uint8_t *p, size_t i, size_t end, const char *name)
+{
+    size_t j = i;
+    while (j < end && p[j] == ' ')
+        j++;
+    if (j + 2 <= end && p[j] == ')' && p[j + 1] == ')')
+        i = j + 2;
+
+    j = i;
+    while (j < end && p[j] == ' ')
+        j++;
+    if (j < end && (p[j] == '\'' || p[j] == '"'))
+        i = j + 1;
+
+    j = i;
+    while (j < end && p[j] == ' ')
+        j++;
+    if (j == i)
+        return 0;
+
+    size_t len = strlen(name);
+    if (j + len > end || memcmp(p + j, name, len) != 0)
+        return 0;
+    return j + len;
+}
+
+/*
+ * Find  bs=B skip=S count=C  in the shell script. The header is at file
+ * offset B*S and is B*C bytes long. It is accepted only when that range
+ * is inside the file and starts with the 64-bit Mach-O magic.
+ */
+static void scan_macho_header(const uint8_t *data, size_t size, E9_APEInfo *info)
+{
+    size_t window = size < E9_APE_HEADER_WINDOW ? size : E9_APE_HEADER_WINDOW;
+
+    for (size_t i = 0; i + 3 <= window; i++)
+    {
+        if (memcmp(data + i, "bs=", 3) != 0)
+            continue;
+
+        uint64_t bs, skip, count;
+        size_t k = dd_number(data, i + 3, window, &bs);
+        if (k == 0 || (k = dd_next(data, k, window, "skip=")) == 0)
+            continue;
+        if ((k = dd_number(data, k, window, &skip)) == 0 ||
+            (k = dd_next(data, k, window, "count=")) == 0)
+            continue;
+        if (dd_number(data, k, window, &count) == 0)
+            continue;
+
+        if (bs == 0 || skip > size / bs || count > size / bs)
+            continue;
+        uint64_t off = bs * skip;
+        uint64_t len = bs * count;
+        if (len < MACHO_HEADER_SIZE || !in_file(size, off, len))
+            continue;
+        if (memcmp(data + off, MACHO_MAGIC_64, 4) != 0)
+            continue;
+
+        info->has_macho = true;
+        info->macho_offset = (off_t)off;
+        info->macho_size = (size_t)len;
+        return;
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * ZipOS
+ * ═══════════════════════════════════════════════════════════════════════ */
+
+/*
+ * Length of the central directory record at `pos`, or 0 when the bytes
+ * in [pos, end) are not one complete record.
+ */
+static size_t cdir_record_len(const uint8_t *data, uint64_t pos, uint64_t end)
+{
+    if (pos > end || end - pos < ZIP_CENTRAL_SIZE)
+        return 0;
+    if (memcmp(data + pos, ZIP_CENTRAL_MAGIC, 4) != 0)
+        return 0;
+    size_t len = (size_t)ZIP_CENTRAL_SIZE + rd16(data + pos + 28) +
+                 rd16(data + pos + 30) + rd16(data + pos + 32);
+    if (len > end - pos)
+        return 0;
+    return len;
+}
+
+/*
+ * Find the ZIP that ZipOS reads: the last end-of-central-directory record
+ * in the file, with its ZIP64 form when a ZIP64 locator precedes it.
+ */
+static void parse_zipos(const uint8_t *data, size_t size, E9_APEInfo *info)
+{
+    if (size < ZIP_END_SIZE)
+        return;
+
+    size_t lowest = size > ZIP_END_SIZE + 65535 ? size - (ZIP_END_SIZE + 65535) : 0;
+    for (size_t i = size - ZIP_END_SIZE + 1; i-- > lowest; )
+    {
+        if (memcmp(data + i, ZIP_END_MAGIC, 4) != 0)
+            continue;
+        if (!in_file(size, i, (uint64_t)ZIP_END_SIZE + rd16(data + i + 20)))
+            continue;
+
+        uint64_t entries = rd16(data + i + 10);
+        uint64_t cd_size = rd32(data + i + 12);
+        uint64_t cd_off = rd32(data + i + 16);
+
+        /* ZIP64: a locator immediately before the record names the real one */
+        if (i >= ZIP64_LOCATOR_SIZE &&
+            memcmp(data + i - ZIP64_LOCATOR_SIZE, ZIP64_LOCATOR_MAGIC, 4) == 0)
+        {
+            uint64_t end64 = rd64(data + i - ZIP64_LOCATOR_SIZE + 8);
+            if (in_file(size, end64, ZIP64_END_SIZE) &&
+                memcmp(data + end64, ZIP64_END_MAGIC, 4) == 0)
+            {
+                entries = rd64(data + end64 + 32);
+                cd_size = rd64(data + end64 + 40);
+                cd_off = rd64(data + end64 + 48);
+            }
+        }
+
+        /* the directory must lie before the record that describes it */
+        if (!in_file(i, cd_off, cd_size) || entries > UINT32_MAX)
+            continue;
+
+        /* the ZIP starts at the lowest local file header that the directory names */
+        uint64_t start = cd_off;
+        uint64_t pos = cd_off;
+        uint64_t cd_end = cd_off + cd_size;
+        for (size_t len; (len = cdir_record_len(data, pos, cd_end)) != 0; pos += len)
+        {
+            uint64_t local = rd32(data + pos + 42);
+            if (local < start && in_file(size, local, 4) &&
+                memcmp(data + local, ZIP_LOCAL_MAGIC, 4) == 0)
+                start = local;
+        }
+
+        info->zipos_start = (off_t)start;
+        info->zipos_central_dir = (off_t)cd_off;
+        info->zipos_central_dir_size = (size_t)cd_size;
+        info->zipos_end = (off_t)(i + ZIP_END_SIZE + rd16(data + i + 20));
+        info->zipos_num_entries = (uint32_t)entries;
+        return;
+    }
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -239,406 +538,271 @@ bool e9_ape_detect(const uint8_t *data, size_t size)
 
 int e9_ape_parse(const uint8_t *data, size_t size, E9_APEInfo *info)
 {
-    if (data == NULL || info == NULL || size < 64)
+    if (data == NULL || info == NULL)
         return -1;
 
-    if (!e9_ape_detect(data, size))
-        return -1;
-
-    memset(info, 0, sizeof(E9_APEInfo));
+    memset(info, 0, sizeof(*info));
+    info->file_size = size;
     info->preserve_zipos = true;
+    info->kind = ape_kind(data, size);
 
-    /* ── Parse MZ header ─────────────────────────────────────────────── */
-
-    info->is_cosmopolitan = (memcmp(data, APE_MAGIC_COSMO, 6) == 0);
-
-    /* Get PE header offset from e_lfanew at 0x3C */
-    info->pe_offset = *(uint32_t *)(data + 0x3C);
-
-    if (info->pe_offset + 24 > (off_t)size)
+    if (info->kind != E9_APE_KIND_NONE)
     {
-        fprintf(stderr, "e9ape: PE header offset 0x%lx out of bounds\n",
-                (unsigned long)info->pe_offset);
+        info->is_cosmopolitan = true;
+        scan_elf_headers(data, size, info);
+        if (info->kind == E9_APE_KIND_MZ)
+            parse_pe(data, size, info);
+        scan_macho_header(data, size, info);
+    }
+    else if (size >= ELF_EHDR_SIZE && memcmp(data, ELF_MAGIC, 4) == 0)
+    {
+        /* --assimilate on Linux / BSD writes the ELF header at offset 0 */
+        if (load_elf(data, size, data, 0, info) < 0)
+            return -1;
+        info->kind = E9_APE_KIND_ELF;
+        info->is_assimilated = true;
+    }
+    else
+    {
         return -1;
     }
 
-    /* Verify PE signature */
-    if (memcmp(data + info->pe_offset, PE_SIGNATURE, 4) != 0)
+    const E9_APEElf *arm64 = &info->elf[E9_APE_ARCH_ARM64];
+    if (arm64->present)
     {
-        fprintf(stderr, "e9ape: Invalid PE signature at 0x%lx\n",
-                (unsigned long)info->pe_offset);
+        info->has_arm64_elf = true;
+        info->arm64_elf_offset = (off_t)arm64->segments[0].offset;
+    }
+
+    if (!info->elf[E9_APE_ARCH_AMD64].present && !arm64->present && !info->has_pe)
         return -1;
-    }
 
-    /* ── Parse shell bootstrap ───────────────────────────────────────── */
-
-    /* Shell script starts after MZ fields, look for heredoc marker */
-    /* Note: shell_start is internal only, not exposed in public E9_APEInfo */
-
-    /* Find heredoc marker (e.g., <<'justinezgyqwu') */
-    for (size_t i = 0x20; i < 128 && i + 16 < size; i++)
-    {
-        if (data[i] == '<' && data[i+1] == '<' && data[i+2] == '\'')
-        {
-            /* Extract marker */
-            size_t j = 0;
-            for (size_t k = i + 3; k < size && j < 31; k++)
-            {
-                if (data[k] == '\'')
-                    break;
-                /* info->heredoc_marker[j++] = data[k]; */
-            }
-            break;
-        }
-    }
-
-    /* ── Parse PE structure (PRIMARY for x86-64) ─────────────────────── */
-
-    off_t pe_coff = info->pe_offset + 4;
-    PE_FILE_HEADER *file_hdr = (PE_FILE_HEADER *)(data + pe_coff);
-
-    info->pe_num_sections = file_hdr->NumberOfSections;
-
-    if (file_hdr->Machine != PE_MACHINE_AMD64 &&
-        file_hdr->Machine != PE_MACHINE_ARM64)
-    {
-        fprintf(stderr, "e9ape: Unsupported PE machine type 0x%x\n",
-                file_hdr->Machine);
-        return -1;
-    }
-
-    /* Parse optional header */
-    off_t pe_opt = pe_coff + sizeof(PE_FILE_HEADER);
-    PE_OPTIONAL_HEADER64 *opt_hdr = (PE_OPTIONAL_HEADER64 *)(data + pe_opt);
-
-    if (opt_hdr->Magic != 0x20B)
-    {
-        fprintf(stderr, "e9ape: Expected PE32+ (0x20B), got 0x%x\n",
-                opt_hdr->Magic);
-        return -1;
-    }
-
-    info->pe_size = opt_hdr->SizeOfImage;
-
-    /* Parse section table */
-    off_t sec_table = pe_opt + file_hdr->SizeOfOptionalHeader;
-    PE_SECTION_HEADER *sections = (PE_SECTION_HEADER *)(data + sec_table);
-
-    /* Cache section info for fast lookup */
-    for (uint16_t i = 0; i < info->pe_num_sections && i < 16; i++)
-    {
-        PE_SECTION_HEADER *sec = &sections[i];
-
-        if (memcmp(sec->Name, ".text", 5) == 0)
-        {
-            info->text_offset = sec->PointerToRawData;
-            info->text_rva = sec->VirtualAddress;
-            info->text_size = sec->SizeOfRawData;
-        }
-        else if (memcmp(sec->Name, ".rdata", 6) == 0)
-        {
-            info->rdata_offset = sec->PointerToRawData;
-            info->rdata_rva = sec->VirtualAddress;
-            info->rdata_size = sec->SizeOfRawData;
-        }
-        else if (memcmp(sec->Name, ".data", 5) == 0)
-        {
-            info->data_offset = sec->PointerToRawData;
-            info->data_rva = sec->VirtualAddress;
-            info->data_size = sec->SizeOfRawData;
-        }
-    }
-
-    /* ── Find embedded ARM64 ELF ─────────────────────────────────────── */
-
-    /* ARM64 ELF is typically after .data section */
-    off_t search_start = info->data_offset + info->data_size;
-    search_start = (search_start + 0xFFF) & ~0xFFF;  /* Align to 4KB */
-
-    for (off_t i = search_start; i + 64 < (off_t)size; i += 0x1000)
-    {
-        if (memcmp(data + i, ELF_MAGIC, 4) == 0)
-        {
-            /* Check if it's ARM64 (e_machine at offset 18) */
-            uint16_t e_machine = *(uint16_t *)(data + i + 18);
-            if (e_machine == ELF_MACHINE_AARCH64)
-            {
-                info->has_arm64_elf = true;
-                info->arm64_elf_offset = i;
-                /* Size would need full ELF parsing */
-                break;
-            }
-            else if (e_machine == ELF_MACHINE_X86_64)
-            {
-                /* This APE was assimilated */
-                info->is_assimilated = true;
-                info->x86_elf_offset = i;
-            }
-        }
-    }
-
-    /* ── Find ZipOS at end ───────────────────────────────────────────── */
-
-    /* Search backwards from end for EOCD signature */
-    for (off_t i = size - 22; i > 0 && i > (off_t)size - 65536; i--)
-    {
-        if (memcmp(data + i, ZIP_END_MAGIC, 4) == 0)
-        {
-            info->zipos_end = i + 22;
-            info->zipos_num_entries = *(uint16_t *)(data + i + 10);
-            info->zipos_central_dir = *(uint32_t *)(data + i + 16);
-
-            /* Find first local header */
-            for (off_t j = 0; j < info->zipos_central_dir && j + 4 < (off_t)size; j++)
-            {
-                if (memcmp(data + j, ZIP_LOCAL_MAGIC, 4) == 0)
-                {
-                    info->zipos_start = j;
-                    break;
-                }
-            }
-            break;
-        }
-    }
-
+    parse_zipos(data, size, info);
     return 0;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
- * Address Translation
+ * Address translation
  * ═══════════════════════════════════════════════════════════════════════ */
 
-/*
- * Convert PE RVA to file offset
- * This is the PRIMARY method for APE patching.
- */
-off_t e9_ape_rva_to_offset(const E9_APEInfo *info, uint32_t rva)
+off_t e9_ape_vaddr_to_offset(const E9_APEInfo *info, E9_APEArch arch,
+                             uint64_t vaddr, size_t len)
 {
-    if (info == NULL)
+    if (info == NULL || (int)arch < 0 || (int)arch >= E9_APE_ARCH_COUNT)
         return -1;
 
-    /* Check .text */
-    if (rva >= info->text_rva &&
-        rva < info->text_rva + info->text_size)
-    {
-        return info->text_offset + (rva - info->text_rva);
-    }
+    const E9_APEElf *elf = &info->elf[arch];
+    if (!elf->present)
+        return -1;
 
-    /* Check .rdata */
-    if (rva >= info->rdata_rva &&
-        rva < info->rdata_rva + info->rdata_size)
+    for (size_t i = 0; i < elf->num_segments; i++)
     {
-        return info->rdata_offset + (rva - info->rdata_rva);
+        const E9_APESegment *s = &elf->segments[i];
+        if (vaddr < s->vaddr)
+            continue;
+        uint64_t delta = vaddr - s->vaddr;
+        if (delta < s->filesz && len <= s->filesz - delta)
+            return (off_t)(s->offset + delta);
     }
-
-    /* Check .data */
-    if (rva >= info->data_rva &&
-        rva < info->data_rva + info->data_size)
-    {
-        return info->data_offset + (rva - info->data_rva);
-    }
-
-    /* In APE, RVA often equals file offset */
-    /* This is a fallback for sections we didn't cache */
-    return rva;
+    return -1;
 }
 
-/*
- * Convert file offset to PE RVA
- */
+int e9_ape_offset_to_vaddr(const E9_APEInfo *info, E9_APEArch arch,
+                           off_t offset, uint64_t *vaddr)
+{
+    if (info == NULL || vaddr == NULL || offset < 0 ||
+        (int)arch < 0 || (int)arch >= E9_APE_ARCH_COUNT)
+        return -1;
+
+    const E9_APEElf *elf = &info->elf[arch];
+    if (!elf->present)
+        return -1;
+
+    for (size_t i = 0; i < elf->num_segments; i++)
+    {
+        const E9_APESegment *s = &elf->segments[i];
+        if ((uint64_t)offset >= s->offset &&
+            (uint64_t)offset - s->offset < s->filesz)
+        {
+            *vaddr = s->vaddr + ((uint64_t)offset - s->offset);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* RVA range to file offset: all of [rva, rva+len) in one section's file data */
+static off_t rva_range_to_offset(const E9_APEInfo *info, uint32_t rva, size_t len)
+{
+    if (info == NULL || !info->has_pe)
+        return -1;
+
+    for (uint16_t i = 0; i < info->pe_num_sections; i++)
+    {
+        const E9_APESection *s = &info->sections[i];
+        uint32_t span = section_span(s);
+        if (rva < s->rva)
+            continue;
+        uint32_t delta = rva - s->rva;
+        if (delta < span && len <= span - delta)
+            return (off_t)s->raw_offset + delta;
+    }
+    return -1;
+}
+
+off_t e9_ape_rva_to_offset(const E9_APEInfo *info, uint32_t rva)
+{
+    return rva_range_to_offset(info, rva, 1);
+}
+
 uint32_t e9_ape_offset_to_rva(const E9_APEInfo *info, off_t offset)
 {
-    if (info == NULL)
+    if (info == NULL || !info->has_pe || offset < 0)
         return 0;
 
-    /* Check .text */
-    if (offset >= info->text_offset &&
-        offset < info->text_offset + (off_t)info->text_size)
+    for (uint16_t i = 0; i < info->pe_num_sections; i++)
     {
-        return info->text_rva + (uint32_t)(offset - info->text_offset);
+        const E9_APESection *s = &info->sections[i];
+        if ((uint64_t)offset >= s->raw_offset &&
+            (uint64_t)offset - s->raw_offset < section_span(s))
+            return s->rva + (uint32_t)((uint64_t)offset - s->raw_offset);
     }
-
-    /* Check .rdata */
-    if (offset >= info->rdata_offset &&
-        offset < info->rdata_offset + (off_t)info->rdata_size)
-    {
-        return info->rdata_rva + (uint32_t)(offset - info->rdata_offset);
-    }
-
-    /* Check .data */
-    if (offset >= info->data_offset &&
-        offset < info->data_offset + (off_t)info->data_size)
-    {
-        return info->data_rva + (uint32_t)(offset - info->data_offset);
-    }
-
-    /* Fallback: in APE, often offset == RVA */
-    return (uint32_t)offset;
+    return 0;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
  * Patching
  * ═══════════════════════════════════════════════════════════════════════ */
 
-/*
- * Apply patch at file offset
- * This is the safest method - directly specifies where in file to patch.
- */
 int e9_ape_patch_offset(uint8_t *data, size_t size, const E9_APEInfo *info,
                         off_t offset, const uint8_t *patch, size_t patch_size)
 {
     if (data == NULL || patch == NULL || patch_size == 0)
         return -1;
 
-    if (offset < 0 || (size_t)(offset + patch_size) > size)
+    if (offset < 0 || !in_file(size, (uint64_t)offset, patch_size))
     {
-        fprintf(stderr, "e9ape: Patch at offset 0x%lx (size %zu) out of bounds\n",
-                (unsigned long)offset, patch_size);
+        fprintf(stderr, "e9ape: patch at offset 0x%llx (size %zu) is outside the file\n",
+                (unsigned long long)offset, patch_size);
         return -1;
     }
 
-    /* Check if patch would damage ZipOS */
-    if (info && info->preserve_zipos && info->zipos_start > 0)
+    if (info != NULL && info->preserve_zipos && info->zipos_end > 0 &&
+        (uint64_t)offset < (uint64_t)info->zipos_end &&
+        (uint64_t)offset + patch_size > (uint64_t)info->zipos_start)
     {
-        if (offset + (off_t)patch_size > info->zipos_start)
-        {
-            fprintf(stderr, "e9ape: Warning: Patch overlaps ZipOS at 0x%lx\n",
-                    (unsigned long)info->zipos_start);
-            /* Continue anyway - user should know */
-        }
+        fprintf(stderr, "e9ape: patch at offset 0x%llx (size %zu) overlaps the ZIP at 0x%llx\n",
+                (unsigned long long)offset, patch_size,
+                (unsigned long long)info->zipos_start);
+        return -1;
     }
 
     memcpy(data + offset, patch, patch_size);
     return 0;
 }
 
-/*
- * Apply patch at PE RVA
- * Converts RVA to file offset using section mapping.
- */
 int e9_ape_patch_rva(uint8_t *data, size_t size, const E9_APEInfo *info,
                      uint32_t rva, const uint8_t *patch, size_t patch_size)
 {
-    if (info == NULL)
-        return -1;
-
-    off_t offset = e9_ape_rva_to_offset(info, rva);
+    off_t offset = rva_range_to_offset(info, rva, patch_size);
     if (offset < 0)
     {
-        fprintf(stderr, "e9ape: Cannot translate RVA 0x%x to file offset\n", rva);
+        fprintf(stderr, "e9ape: RVA 0x%x (size %zu) is not in one PE section's file data\n",
+                rva, patch_size);
         return -1;
     }
-
     return e9_ape_patch_offset(data, size, info, offset, patch, patch_size);
 }
 
-/*
- * Legacy API: Patch at "ELF virtual address"
- * Since APE has no x86-64 ELF, this maps through PE sections.
- * Assumes VA = ImageBase + RVA pattern.
- */
+int e9_ape_patch_vaddr(uint8_t *data, size_t size, const E9_APEInfo *info,
+                       E9_APEArch arch, uint64_t vaddr,
+                       const uint8_t *patch, size_t patch_size)
+{
+    off_t offset = e9_ape_vaddr_to_offset(info, arch, vaddr, patch_size);
+    if (offset < 0)
+    {
+        fprintf(stderr, "e9ape: address 0x%llx (size %zu) is not in one ELF segment's file data\n",
+                (unsigned long long)vaddr, patch_size);
+        return -1;
+    }
+    return e9_ape_patch_offset(data, size, info, offset, patch, patch_size);
+}
+
 int e9_ape_patch(uint8_t *data, size_t size, const E9_APEInfo *info,
                  uint64_t vaddr, const uint8_t *patch, size_t patch_size)
 {
     if (info == NULL)
         return -1;
 
-    /* If this APE was assimilated and has a real ELF header, we could
-     * use ELF program headers. But for normal APE, use PE mapping. */
+    if (info->elf[E9_APE_ARCH_AMD64].present)
+        return e9_ape_patch_vaddr(data, size, info, E9_APE_ARCH_AMD64,
+                                  vaddr, patch, patch_size);
 
-    /* Convert VA to RVA: typically VA = 0x400000 + RVA in APE */
-    uint32_t rva;
-    if (vaddr >= 0x400000 && vaddr < 0x500000)
-    {
-        rva = (uint32_t)(vaddr - 0x400000);
-    }
-    else if (vaddr < 0x100000)
-    {
-        /* Already an RVA or file offset */
-        rva = (uint32_t)vaddr;
-    }
-    else
-    {
-        fprintf(stderr, "e9ape: Unusual virtual address 0x%lx, treating as RVA\n",
-                (unsigned long)vaddr);
-        rva = (uint32_t)vaddr;
-    }
+    if (info->has_pe && vaddr >= info->pe_image_base &&
+        vaddr - info->pe_image_base <= UINT32_MAX)
+        return e9_ape_patch_rva(data, size, info,
+                                (uint32_t)(vaddr - info->pe_image_base),
+                                patch, patch_size);
 
-    return e9_ape_patch_rva(data, size, info, rva, patch, patch_size);
+    fprintf(stderr, "e9ape: no x86-64 view maps address 0x%llx\n",
+            (unsigned long long)vaddr);
+    return -1;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
- * ZipOS
+ * ZipOS listing
  * ═══════════════════════════════════════════════════════════════════════ */
 
 E9_ZipOSEntry *e9_ape_zipos_list(const uint8_t *data, size_t size,
                                const E9_APEInfo *info, size_t *out_count)
 {
-    if (data == NULL || info == NULL || out_count == NULL)
-    {
-        if (out_count) *out_count = 0;
+    if (out_count == NULL)
         return NULL;
-    }
+    *out_count = 0;
 
-    if (info->zipos_central_dir == 0)
-    {
-        *out_count = 0;
+    if (data == NULL || info == NULL || info->zipos_end <= 0)
         return NULL;
-    }
+    if (!in_file(size, (uint64_t)info->zipos_central_dir, info->zipos_central_dir_size))
+        return NULL;
 
-    /* Count entries from central directory */
+    uint64_t begin = (uint64_t)info->zipos_central_dir;
+    uint64_t end = begin + info->zipos_central_dir_size;
+
     size_t count = 0;
-    off_t pos = info->zipos_central_dir;
-
-    while (pos + 46 < (off_t)size)
-    {
-        if (memcmp(data + pos, ZIP_CENTRAL_MAGIC, 4) != 0)
-            break;
-
+    uint64_t pos = begin;
+    for (size_t len; (len = cdir_record_len(data, pos, end)) != 0; pos += len)
         count++;
-        uint16_t name_len = *(uint16_t *)(data + pos + 28);
-        uint16_t extra_len = *(uint16_t *)(data + pos + 30);
-        uint16_t comment_len = *(uint16_t *)(data + pos + 32);
-        pos += 46 + name_len + extra_len + comment_len;
-    }
-
     if (count == 0)
-    {
-        *out_count = 0;
         return NULL;
-    }
 
-    /* Allocate and fill entries */
     E9_ZipOSEntry *entries = (E9_ZipOSEntry *)calloc(count, sizeof(E9_ZipOSEntry));
     if (entries == NULL)
-    {
-        *out_count = 0;
         return NULL;
-    }
 
-    pos = info->zipos_central_dir;
-    for (size_t i = 0; i < count && pos + 46 < (off_t)size; i++)
+    pos = begin;
+    for (size_t i = 0; i < count; i++)
     {
-        entries[i].compression = *(uint16_t *)(data + pos + 10);
-        entries[i].crc32 = *(uint32_t *)(data + pos + 16);
-        entries[i].compressed_size = *(uint32_t *)(data + pos + 20);
-        entries[i].uncompressed_size = *(uint32_t *)(data + pos + 24);
-        entries[i].local_header_offset = *(uint32_t *)(data + pos + 42);
+        /* same bytes as the counting pass, so every record is complete */
+        size_t len = cdir_record_len(data, pos, end);
+        const uint8_t *r = data + pos;
+        uint16_t name_len = rd16(r + 28);
 
-        uint16_t name_len = *(uint16_t *)(data + pos + 28);
-        uint16_t extra_len = *(uint16_t *)(data + pos + 30);
-        uint16_t comment_len = *(uint16_t *)(data + pos + 32);
-
-        entries[i].name = (char *)malloc(name_len + 1);
-        if (entries[i].name)
+        entries[i].compression = rd16(r + 10);
+        entries[i].crc32 = rd32(r + 16);
+        entries[i].compressed_size = rd32(r + 20);
+        entries[i].uncompressed_size = rd32(r + 24);
+        entries[i].local_header_offset = (off_t)rd32(r + 42);
+        entries[i].name = (char *)malloc((size_t)name_len + 1);
+        if (entries[i].name == NULL)
         {
-            memcpy(entries[i].name, data + pos + 46, name_len);
-            entries[i].name[name_len] = '\0';
-            entries[i].is_directory = (name_len > 0 &&
-                                       entries[i].name[name_len - 1] == '/');
+            e9_ape_zipos_free_list(entries, count);
+            return NULL;
         }
+        memcpy(entries[i].name, r + ZIP_CENTRAL_SIZE, name_len);
+        entries[i].name[name_len] = '\0';
+        entries[i].is_directory = (name_len > 0 && r[ZIP_CENTRAL_SIZE + name_len - 1] == '/');
 
-        pos += 46 + name_len + extra_len + comment_len;
+        pos += len;
     }
 
     *out_count = count;
@@ -670,7 +834,7 @@ bool e9_ape_zipos_exists(const uint8_t *data, size_t size,
     bool found = false;
     for (size_t i = 0; i < count; i++)
     {
-        if (entries[i].name && strcmp(entries[i].name, path) == 0)
+        if (strcmp(entries[i].name, path) == 0)
         {
             found = true;
             break;
@@ -709,29 +873,72 @@ const char *e9_ape_get_self_path(void)
     return NULL;
 }
 
-/*
- * Debug: Print APE info
- */
+static void dump_elf(const E9_APEElf *elf, const char *name, FILE *out)
+{
+    if (!elf->present)
+    {
+        fprintf(out, "  ELF %s: none\n", name);
+        return;
+    }
+    fprintf(out, "  ELF %s: header text at 0x%llx, entry 0x%llx, %u program headers at 0x%llx\n",
+            name, (unsigned long long)elf->header_offset,
+            (unsigned long long)elf->entry, elf->phnum,
+            (unsigned long long)elf->phoff);
+    for (size_t i = 0; i < elf->num_segments; i++)
+    {
+        const E9_APESegment *s = &elf->segments[i];
+        fprintf(out, "    load %c%c%c vaddr=0x%llx offset=0x%llx filesz=0x%llx memsz=0x%llx\n",
+                (s->flags & 4) ? 'r' : '-', (s->flags & 2) ? 'w' : '-',
+                (s->flags & 1) ? 'x' : '-',
+                (unsigned long long)s->vaddr, (unsigned long long)s->offset,
+                (unsigned long long)s->filesz, (unsigned long long)s->memsz);
+    }
+}
+
 void e9_ape_dump_info(const E9_APEInfo *info, FILE *out)
 {
+    static const char *const kinds[] = {
+        "none", "MZqFpD (MZ)", "jartsr (UNIX only)", "APEDBG (debug)", "ELF (assimilated)"
+    };
+
     if (info == NULL || out == NULL)
         return;
 
     fprintf(out, "APE Info:\n");
-    fprintf(out, "  Cosmopolitan: %s\n", info->is_cosmopolitan ? "yes" : "no");
-    fprintf(out, "  PE offset: 0x%lx\n", (unsigned long)info->pe_offset);
-    fprintf(out, "  Sections: %u\n", info->pe_num_sections);
-    fprintf(out, "  .text: offset=0x%lx rva=0x%x size=0x%zx\n",
-            (unsigned long)info->text_offset, info->text_rva, info->text_size);
-    fprintf(out, "  .rdata: offset=0x%lx rva=0x%x size=0x%zx\n",
-            (unsigned long)info->rdata_offset, info->rdata_rva, info->rdata_size);
-    fprintf(out, "  .data: offset=0x%lx rva=0x%x size=0x%zx\n",
-            (unsigned long)info->data_offset, info->data_rva, info->data_size);
-    fprintf(out, "  ARM64 ELF: %s", info->has_arm64_elf ? "yes" : "no");
-    if (info->has_arm64_elf)
-        fprintf(out, " at 0x%lx", (unsigned long)info->arm64_elf_offset);
-    fprintf(out, "\n");
-    fprintf(out, "  Assimilated: %s\n", info->is_assimilated ? "yes" : "no");
-    fprintf(out, "  ZipOS: start=0x%lx entries=%u\n",
-            (unsigned long)info->zipos_start, info->zipos_num_entries);
+    fprintf(out, "  Size: %zu bytes\n", info->file_size);
+    fprintf(out, "  Magic: %s\n",
+            (unsigned)info->kind < sizeof(kinds) / sizeof(kinds[0]) ? kinds[info->kind] : "?");
+    dump_elf(&info->elf[E9_APE_ARCH_AMD64], "x86-64", out);
+    dump_elf(&info->elf[E9_APE_ARCH_ARM64], "aarch64", out);
+
+    if (info->has_pe)
+    {
+        fprintf(out, "  PE: header at 0x%llx, machine 0x%x, image base 0x%llx, %u sections\n",
+                (unsigned long long)info->pe_offset, info->pe_machine,
+                (unsigned long long)info->pe_image_base, info->pe_num_sections);
+        for (uint16_t i = 0; i < info->pe_num_sections; i++)
+        {
+            const E9_APESection *s = &info->sections[i];
+            fprintf(out, "    %-8s rva=0x%x vsize=0x%x offset=0x%x size=0x%x\n",
+                    s->name, s->rva, s->virtual_size, s->raw_offset, s->raw_size);
+        }
+    }
+    else
+    {
+        fprintf(out, "  PE: none\n");
+    }
+
+    if (info->has_macho)
+        fprintf(out, "  Mach-O x86-64 header: offset=0x%llx size=0x%zx\n",
+                (unsigned long long)info->macho_offset, info->macho_size);
+    else
+        fprintf(out, "  Mach-O x86-64 header: none\n");
+
+    if (info->zipos_end > 0)
+        fprintf(out, "  ZipOS: start=0x%llx directory=0x%llx end=0x%llx entries=%u\n",
+                (unsigned long long)info->zipos_start,
+                (unsigned long long)info->zipos_central_dir,
+                (unsigned long long)info->zipos_end, info->zipos_num_entries);
+    else
+        fprintf(out, "  ZipOS: none\n");
 }

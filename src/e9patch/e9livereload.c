@@ -4,7 +4,7 @@
  * ═══════════════════════════════════════════════════════════════════════
  *
  * Wires together the following components:
- *   - e9ape.h: APE parsing and PE-based patching (no ELF for x86-64!)
+ *   - e9ape.h: APE parsing (ELF view for each architecture, PE view) and patching
  *   - e9binaryen.h: Object file diffing and patch generation
  *   - e9wasm_host.h: Memory mapping and icache flush
  *
@@ -983,13 +983,15 @@ uint32_t e9_livereload_apply_patch(E9PatchTargetType target_type,
             break;
 
         case E9_PATCH_TARGET_VA:
-            /* VA to RVA: typically VA = 0x400000 + RVA */
-            if (address >= 0x400000)
-                p->file_offset = e9_ape_rva_to_offset(&g_state.ape_info,
-                                                       (uint32_t)(address - 0x400000));
-            else
-                p->file_offset = (off_t)address;
+        {
+            /* A run-time address belongs to the architecture that is running:
+             * translate it through that architecture's ELF program headers. */
+            int arch = e9_ape_host_arch();
+            p->file_offset = arch < 0 ? -1 :
+                e9_ape_vaddr_to_offset(&g_state.ape_info, (E9_APEArch)arch,
+                                       address, patch_size);
             break;
+        }
     }
 
     if (p->file_offset < 0)

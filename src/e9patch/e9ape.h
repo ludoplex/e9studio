@@ -1,27 +1,51 @@
 /*
  * e9ape.h
- * APE (Actually Portable Executable) Binary Rewriting Support
+ * APE (Actually Portable Executable) parsing and same-size patching
  * ═══════════════════════════════════════════════════════════════════════
  *
- * Based on RE analysis of actual APE binary (cosmocc output).
+ * The parser follows the APE file format specification
+ * (ape/specification.md in jart/cosmopolitan) and the checks its
+ * reference loader makes (ape/loader.c). What the specification defines,
+ * and what this file reads:
  *
- * KEY INSIGHT: APE has NO x86-64 ELF header embedded!
+ *   File magic     One of three 8-byte values: "MZqFpD='", "jartsr='" or
+ *                  "APEDBG='". The file is also a shell script.
  *
- * Structure discovered via RE:
- *   0x00000 - MZ header "MZqFpD" + shell script bootstrap
- *   0x10A58 - PE header (e_lfanew points here)
- *   0x11000 - .text section (file offset == RVA in APE)
- *   0x2F000 - .rdata section
- *   0x35000 - .data section
- *   0x3C000 - ARM64 ELF (for aarch64 only)
- *   EOF-256 - ZipOS (.cosmo, .symtab.*)
+ *   ELF headers    NOT at a fixed offset. Each one is written as text in
+ *                  a shell statement, printf '\177ELF\2\1\1\011...', that
+ *                  uses plain ASCII and octal escapes. The statements are
+ *                  in the first 8192 bytes. A fat binary has one for each
+ *                  CPU architecture, so e_machine of the decoded header
+ *                  says which architecture a statement belongs to. Each
+ *                  header's e_phoff points at ordinary Elf64_Phdr records
+ *                  in the file; their PT_LOAD entries map virtual
+ *                  addresses to file offsets.
  *
- * For patching x86-64:
- *   - Use PE sections as ground truth
- *   - file_offset often equals RVA
- *   - No ELF program headers to parse
+ *   PE header      At e_lfanew (offset 0x3C) when the magic is "MZqFpD='".
+ *                  Used by Windows. Its section table maps RVAs to file
+ *                  offsets; ImageBase + RVA is the virtual address.
  *
- * Pure C implementation for cosmo-bde dogfooding.
+ *   Mach-O header  x86-64 only. Located by the shell statement
+ *                  dd if="$o" of="$o" bs=B skip=S count=C conv=notrunc
+ *                  at file offset B*S, length B*C.
+ *
+ *   ZipOS          An ordinary ZIP central directory at the end of the
+ *                  file. This is not part of the APE specification.
+ *
+ * A layout measured on cosmocc 4.0.2 output (hello world, 409412 bytes):
+ *
+ *   0x00000  "MZqFpD='" + MZ stub + shell script
+ *   0x0038d  printf '...'  x86-64 ELF header (e_machine 62, e_phoff 0xb48)
+ *   0x004aa  printf '...'  AArch64 ELF header (e_machine 183, e_phoff 0xea8)
+ *   0x00c98  x86-64 Mach-O header (dd bs=1 skip=3224 count=528)
+ *   0x10000  x86-64 PT_LOAD R+X, vaddr 0x400000
+ *   0x10a58  PE header, ImageBase 0x3f0000; .text RVA 0x11000 at 0x11000
+ *   0x3c000  AArch64 PT_LOAD R+X, vaddr 0x800000000
+ *   0x63e60  ZIP central directory
+ *
+ * So one x86-64 code byte has two names, virtual address 0x401000 through
+ * the ELF program headers and RVA 0x11000 through the PE section table,
+ * and both give file offset 0x11000. AArch64 code has only the ELF name.
  *
  * Copyright (C) 2024 E9Patch Contributors
  * License: GPLv3+
@@ -40,47 +64,106 @@
 extern "C" {
 #endif
 
-/*
- * APE Info structure (opaque, use accessors)
- */
+/* ═══════════════════════════════════════════════════════════════════════
+ * Constants
+ * ═══════════════════════════════════════════════════════════════════════ */
+
+#define E9_APE_MAGIC_MZ        "MZqFpD='"   /* canonical: also a PE and a BIOS image */
+#define E9_APE_MAGIC_UNIX      "jartsr='"   /* no MZ / PE header */
+#define E9_APE_MAGIC_DBG       "APEDBG='"   /* forces the /bin/sh path */
+#define E9_APE_MAGIC_SIZE      8
+
+/* The specification puts every ELF header statement in this many bytes */
+#define E9_APE_HEADER_WINDOW   8192
+
+#define E9_APE_MAX_SEGMENTS    16
+#define E9_APE_MAX_SECTIONS    32
+
+typedef enum {
+    E9_APE_KIND_NONE = 0,
+    E9_APE_KIND_MZ,      /* starts with "MZqFpD='" */
+    E9_APE_KIND_UNIX,    /* starts with "jartsr='" */
+    E9_APE_KIND_DBG,     /* starts with "APEDBG='" */
+    E9_APE_KIND_ELF      /* starts with an ELF header: an APE after --assimilate on Linux / BSD */
+} E9_APEKind;
+
+typedef enum {
+    E9_APE_ARCH_AMD64 = 0,   /* e_machine 62 (EM_X86_64) */
+    E9_APE_ARCH_ARM64 = 1    /* e_machine 183 (EM_AARCH64) */
+} E9_APEArch;
+#define E9_APE_ARCH_COUNT      2
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * Parsed structure
+ * ═══════════════════════════════════════════════════════════════════════ */
+
+/* One PT_LOAD program header */
 typedef struct {
-    /* File info */
-    size_t file_size;
-    bool is_cosmopolitan;
+    uint64_t vaddr;     /* p_vaddr */
+    uint64_t offset;    /* p_offset */
+    uint64_t filesz;    /* p_filesz: bytes that the file holds */
+    uint64_t memsz;     /* p_memsz: filesz plus zero-filled bytes */
+    uint32_t flags;     /* p_flags: 1 execute, 2 write, 4 read */
+} E9_APESegment;
 
-    /* PE location */
-    off_t pe_offset;
-    size_t pe_size;
-    uint16_t pe_num_sections;
+/* The ELF view for one CPU architecture */
+typedef struct {
+    bool     present;
+    off_t    header_offset;   /* first byte of the header text after "printf '"; 0 when kind is ELF */
+    uint8_t  osabi;           /* e_ident[EI_OSABI] */
+    uint16_t type;            /* e_type: 2 ET_EXEC, 3 ET_DYN */
+    uint64_t entry;           /* e_entry */
+    uint64_t phoff;           /* e_phoff */
+    uint16_t phnum;           /* e_phnum */
+    size_t   num_segments;
+    E9_APESegment segments[E9_APE_MAX_SEGMENTS];   /* PT_LOAD entries in file order */
+} E9_APEElf;
 
-    /* Section cache (for fast patching) */
-    off_t text_offset;
-    uint32_t text_rva;
-    size_t text_size;
+/* One PE section */
+typedef struct {
+    char     name[9];
+    uint32_t rva;             /* VirtualAddress */
+    uint32_t virtual_size;
+    uint32_t raw_offset;      /* PointerToRawData */
+    uint32_t raw_size;        /* SizeOfRawData */
+    uint32_t characteristics;
+} E9_APESection;
 
-    off_t rdata_offset;
-    uint32_t rdata_rva;
-    size_t rdata_size;
+typedef struct {
+    /* File */
+    size_t     file_size;
+    E9_APEKind kind;
+    bool       is_cosmopolitan;    /* starts with one of the three APE magics */
+    bool       is_assimilated;     /* kind is ELF */
 
-    off_t data_offset;
-    uint32_t data_rva;
-    size_t data_size;
+    /* ELF views, indexed by E9_APEArch */
+    E9_APEElf  elf[E9_APE_ARCH_COUNT];
+    bool       has_arm64_elf;      /* elf[E9_APE_ARCH_ARM64].present */
+    off_t      arm64_elf_offset;   /* file offset of the first AArch64 PT_LOAD */
 
-    /* Embedded architectures */
-    bool has_arm64_elf;
-    off_t arm64_elf_offset;
+    /* PE view (x86-64 Windows) */
+    bool       has_pe;
+    off_t      pe_offset;          /* e_lfanew */
+    uint16_t   pe_machine;
+    uint64_t   pe_image_base;
+    size_t     pe_size;            /* SizeOfImage */
+    uint16_t   pe_num_sections;
+    E9_APESection sections[E9_APE_MAX_SECTIONS];
 
-    bool is_assimilated;   /* Has ELF header (--assimilate was run) */
-    off_t x86_elf_offset;
+    /* x86-64 Mach-O header that the shell script copies to offset 0 on macOS */
+    bool       has_macho;
+    off_t      macho_offset;
+    size_t     macho_size;
 
     /* ZipOS */
-    off_t zipos_start;
-    off_t zipos_central_dir;
-    off_t zipos_end;
-    uint32_t zipos_num_entries;
+    off_t      zipos_start;        /* lowest local file header; 0 when there is no ZIP */
+    off_t      zipos_central_dir;
+    size_t     zipos_central_dir_size;
+    off_t      zipos_end;          /* one past the end-of-central-directory record */
+    uint32_t   zipos_num_entries;
 
-    /* Config */
-    bool preserve_zipos;
+    /* Config: refuse a patch that overlaps the ZIP. e9_ape_parse sets it. */
+    bool       preserve_zipos;
 } E9_APEInfo;
 
 /*
@@ -97,63 +180,92 @@ typedef struct {
 } E9_ZipOSEntry;
 
 /* ═══════════════════════════════════════════════════════════════════════
- * Detection
+ * Detection and parsing
  * ═══════════════════════════════════════════════════════════════════════ */
 
 /*
- * Check if data is APE format
- * Returns true if MZqFpD magic or MZ+PE with heredoc
+ * True when the data starts with one of the three APE magics.
+ * A plain Windows executable (MZ + PE) is not an APE and gives false.
  */
 bool e9_ape_detect(const uint8_t *data, size_t size);
 
 /*
- * Parse APE structure
- * Returns 0 on success, -1 on error
+ * Parse an APE, or an APE that --assimilate turned into an ELF.
+ * Every offset and length that is stored in *info lies inside the file.
+ * Returns 0 on success. Returns -1 when the data is not an APE, or when
+ * it has no usable ELF header and no usable PE header.
  */
 int e9_ape_parse(const uint8_t *data, size_t size, E9_APEInfo *info);
 
+/*
+ * The CPU architecture that this code was compiled for, or -1.
+ * A fat APE holds one compilation for each architecture, so the value is
+ * correct for the CPU that runs it.
+ */
+int e9_ape_host_arch(void);
+
 /* ═══════════════════════════════════════════════════════════════════════
- * Address Translation
+ * Address translation
  * ═══════════════════════════════════════════════════════════════════════ */
 
 /*
- * Convert PE RVA to file offset
- * PRIMARY method for APE - uses PE section table
- * Returns -1 if RVA not found in any section
+ * ELF virtual address to file offset, through the PT_LOAD entries of one
+ * architecture. All of [vaddr, vaddr+len) must be bytes that the file
+ * holds in one segment; use len 1 for a single address.
+ * Returns -1 when it is not (unmapped, or zero-filled memory).
+ */
+off_t e9_ape_vaddr_to_offset(const E9_APEInfo *info, E9_APEArch arch,
+                             uint64_t vaddr, size_t len);
+
+/*
+ * File offset to ELF virtual address for one architecture.
+ * Returns 0 and sets *vaddr, or returns -1 when no segment holds the offset.
+ */
+int e9_ape_offset_to_vaddr(const E9_APEInfo *info, E9_APEArch arch,
+                           off_t offset, uint64_t *vaddr);
+
+/*
+ * PE RVA to file offset, through the PE section table.
+ * Returns -1 when no section holds the RVA in its file data.
  */
 off_t e9_ape_rva_to_offset(const E9_APEInfo *info, uint32_t rva);
 
 /*
- * Convert file offset to PE RVA
- * Returns 0 if offset not in mapped section
+ * File offset to PE RVA.
+ * Returns 0 when no section holds the offset.
  */
 uint32_t e9_ape_offset_to_rva(const E9_APEInfo *info, off_t offset);
 
 /* ═══════════════════════════════════════════════════════════════════════
- * Patching
+ * Patching (same size, in place)
  * ═══════════════════════════════════════════════════════════════════════ */
 
 /*
- * Apply patch at file offset (RECOMMENDED)
- * Directly patches bytes at specified offset
- * Returns 0 on success, -1 on error
+ * Write patch_size bytes at a file offset.
+ * Fails when the range is outside the file, or when it overlaps the ZIP
+ * and info->preserve_zipos is set. info may be NULL (no ZIP check).
+ * Returns 0 on success, -1 on error.
  */
 int e9_ape_patch_offset(uint8_t *data, size_t size, const E9_APEInfo *info,
                         off_t offset, const uint8_t *patch, size_t patch_size);
 
 /*
- * Apply patch at PE RVA
- * Converts RVA to file offset, then patches
- * Returns 0 on success, -1 on error
+ * Write at a PE RVA. The whole patch must lie in one section's file data.
  */
 int e9_ape_patch_rva(uint8_t *data, size_t size, const E9_APEInfo *info,
                      uint32_t rva, const uint8_t *patch, size_t patch_size);
 
 /*
- * Apply patch at virtual address (LEGACY)
- * For compatibility with ELF-style addresses
- * Assumes VA = 0x400000 + RVA (typical APE layout)
- * Returns 0 on success, -1 on error
+ * Write at an ELF virtual address of one architecture. The whole patch
+ * must lie in one segment's file data.
+ */
+int e9_ape_patch_vaddr(uint8_t *data, size_t size, const E9_APEInfo *info,
+                       E9_APEArch arch, uint64_t vaddr,
+                       const uint8_t *patch, size_t patch_size);
+
+/*
+ * Write at an x86-64 virtual address. Uses the x86-64 ELF program
+ * headers; when the file has none, uses the PE view (vaddr - ImageBase).
  */
 int e9_ape_patch(uint8_t *data, size_t size, const E9_APEInfo *info,
                  uint64_t vaddr, const uint8_t *patch, size_t patch_size);
@@ -193,13 +305,6 @@ const char *e9_ape_get_self_path(void);
  * Debug: dump APE info to file
  */
 void e9_ape_dump_info(const E9_APEInfo *info, FILE *out);
-
-/* ═══════════════════════════════════════════════════════════════════════
- * Constants
- * ═══════════════════════════════════════════════════════════════════════ */
-
-#define E9_APE_MAGIC_COSMO     "MZqFpD"
-#define E9_APE_DEFAULT_BASE    0x400000
 
 #ifdef __cplusplus
 }

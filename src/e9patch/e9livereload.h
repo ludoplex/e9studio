@@ -16,10 +16,10 @@
  *   4. e9_livereload_shutdown() - Cleanup
  *
  * Architecture:
- *   - Uses PE sections (via e9ape.h) for address translation
+ *   - Uses the ELF program headers and PE sections (via e9ape.h) for address translation
  *   - Uses Binaryen (via e9binaryen.h) for object diffing
  *   - Uses WAMR host (via e9wasm_host.h) for icache flush
- *   - No ELF assumptions for x86-64 (APE has no x86-64 ELF!)
+ *   - An APE holds one ELF header for each architecture, as printf text in its shell script
  *
  * Pure C implementation for cosmo-bde dogfooding.
  *
@@ -116,7 +116,7 @@ typedef void (*E9LiveReloadCallback)(const E9LiveReloadEvent *event,
 typedef enum {
     E9_PATCH_TARGET_FILE_OFFSET = 0, /* Direct file offset */
     E9_PATCH_TARGET_PE_RVA = 1,      /* PE relative virtual address */
-    E9_PATCH_TARGET_VA = 2,          /* Virtual address (legacy) */
+    E9_PATCH_TARGET_VA = 2,          /* Virtual address of the running architecture */
 } E9PatchTargetType;
 
 typedef enum {

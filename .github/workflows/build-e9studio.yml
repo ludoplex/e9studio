@@ -84,6 +84,19 @@ jobs:
       - name: Build and check (native gcc)
         run: make -f Makefile.e9studio CC=gcc AR=ar check
 
+  # FUNCTION_MANIFEST.md and the FUNCTION_SUBMANIFEST.md files must equal what the generator writes
+  manifest-drift:
+    name: generated manifests are reproducible
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+      - name: Regenerate manifests and fail on drift
+        run: sh .github/ci-kit/drift-gate.sh -C . -g 'python3 .github/ci-kit/manifest-gen.py .'
+
   release:
     needs: [ build-ape, run-ape ]
     runs-on: ubuntu-latest

@@ -6,7 +6,7 @@ Deterministic index of named declarations (C/C++, shell, Python, JavaScript) in 
 
 Indexed directories: 18
 Indexed source files: 151
-Indexed named declarations: 2614
+Indexed named declarations: 2615
 
 ## Coverage Rules
 
@@ -20,7 +20,7 @@ Indexed named declarations: 2614
 - [`examples/plugins`](./examples/plugins/FUNCTION_SUBMANIFEST.md): 1 source files, 5 named declarations.
 - [`gen/domain`](./gen/domain/FUNCTION_SUBMANIFEST.md): 2 source files, 24 named declarations.
 - [`ide-plugins/vscode/src`](./ide-plugins/vscode/src/FUNCTION_SUBMANIFEST.md): 1 source files, 11 named declarations.
-- [`src/e9patch`](./src/e9patch/FUNCTION_SUBMANIFEST.md): 38 source files, 387 named declarations.
+- [`src/e9patch`](./src/e9patch/FUNCTION_SUBMANIFEST.md): 38 source files, 388 named declarations.
 - [`src/e9patch/analysis`](./src/e9patch/analysis/FUNCTION_SUBMANIFEST.md): 20 source files, 593 named declarations.
 - [`src/e9patch/ide`](./src/e9patch/ide/FUNCTION_SUBMANIFEST.md): 4 source files, 69 named declarations.
 - [`src/e9patch/platform`](./src/e9patch/platform/FUNCTION_SUBMANIFEST.md): 5 source files, 125 named declarations.

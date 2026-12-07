@@ -528,6 +528,30 @@ static void cdir_entry(const uint8_t *r, CdirEntry *e)
     }
 }
 
+/* End of the highest file range below `limit` that a program image owns */
+static uint64_t images_end(const E9_APEInfo *info, uint64_t limit)
+{
+    uint64_t end = 0;
+
+    for (int a = 0; a < E9_APE_ARCH_COUNT; a++)
+    {
+        const E9_APEElf *elf = &info->elf[a];
+        for (size_t i = 0; elf->present && i < elf->num_segments; i++)
+        {
+            uint64_t e = elf->segments[i].offset + elf->segments[i].filesz;
+            if (e <= limit && e > end)
+                end = e;
+        }
+    }
+    for (uint16_t i = 0; info->has_pe && i < info->pe_num_sections; i++)
+    {
+        uint64_t e = (uint64_t)info->sections[i].raw_offset + info->sections[i].raw_size;
+        if (e <= limit && e > end)
+            end = e;
+    }
+    return end;
+}
+
 /*
  * Find the ZIP that ZipOS reads: the last end-of-central-directory record
  * in the file, with its ZIP64 form when a ZIP64 locator precedes it.
@@ -571,14 +595,41 @@ static void parse_zipos(const uint8_t *data, size_t size, E9_APEInfo *info)
         uint64_t start = cd_off;
         uint64_t pos = cd_off;
         uint64_t cd_end = cd_off + cd_size;
+        uint64_t seen = 0;
+        bool incomplete = false;
         for (size_t len; (len = cdir_record_len(data, pos, cd_end)) != 0; pos += len)
         {
             CdirEntry e;
             cdir_entry(data + pos, &e);
-            if (e.local < start && in_file(size, e.local, 4) &&
+            seen++;
+            if (e.local < cd_off && in_file(size, e.local, 4) &&
                 memcmp(data + e.local, ZIP_LOCAL_MAGIC, 4) == 0)
-                start = e.local;
+            {
+                if (e.local < start)
+                    start = e.local;
+            }
+            else
+            {
+                incomplete = true;
+            }
         }
+        if (seen != entries)
+            incomplete = true;
+
+        /*
+         * Fail closed. When a record does not lead to a local file header
+         * (an offset that is unknown, outside the file, or not a header) or
+         * the directory holds fewer records than it declares, the true start
+         * of the ZIP is not known. Protect everything after the program
+         * images, which is the only place ZIP content can be.
+         */
+        if (incomplete)
+        {
+            uint64_t images = images_end(info, cd_off);
+            if (images < start)
+                start = images;
+        }
+        info->zipos_incomplete = incomplete;
 
         info->zipos_start = (off_t)start;
         info->zipos_central_dir = (off_t)cd_off;
@@ -848,9 +899,9 @@ E9_ZipOSEntry *e9_ape_zipos_list(const uint8_t *data, size_t size,
         entries[i].crc32 = rd32(r + 16);
         CdirEntry e;
         cdir_entry(r, &e);
-        entries[i].compressed_size = (size_t)e.compressed;
-        entries[i].uncompressed_size = (size_t)e.uncompressed;
-        entries[i].local_header_offset = (off_t)e.local;
+        entries[i].compressed_size = e.compressed;
+        entries[i].uncompressed_size = e.uncompressed;
+        entries[i].local_header_offset = e.local;
         entries[i].name = (char *)malloc((size_t)name_len + 1);
         if (entries[i].name == NULL)
         {
@@ -994,10 +1045,11 @@ void e9_ape_dump_info(const E9_APEInfo *info, FILE *out)
         fprintf(out, "  Mach-O x86-64 header: none\n");
 
     if (info->zipos_end > 0)
-        fprintf(out, "  ZipOS: start=0x%llx directory=0x%llx end=0x%llx entries=%u\n",
+        fprintf(out, "  ZipOS: start=0x%llx directory=0x%llx end=0x%llx entries=%u%s\n",
                 (unsigned long long)info->zipos_start,
                 (unsigned long long)info->zipos_central_dir,
-                (unsigned long long)info->zipos_end, info->zipos_num_entries);
+                (unsigned long long)info->zipos_end, info->zipos_num_entries,
+                info->zipos_incomplete ? " (directory incomplete: range starts after the program images)" : "");
     else
         fprintf(out, "  ZipOS: none\n");
 }

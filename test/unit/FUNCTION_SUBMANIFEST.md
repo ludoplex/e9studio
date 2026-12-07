@@ -32,14 +32,14 @@ Path: `test/unit/ape_test.c`
 - L398: `TEST` (c_function_definition)
 - L437: `syn_zip` (c_function_definition)
 - L458: `TEST` (c_function_definition)
-- L500: `syn_zip64` (c_function_definition)
-- L530: `TEST` (c_function_definition)
-- L573: `TEST` (c_function_definition)
-- L615: `TEST` (c_function_definition)
-- L701: `TEST` (c_function_definition)
-- L759: `lcg` (c_function_definition)
-- L765: `TEST` (c_function_definition)
-- L802: `TEST` (c_function_definition)
+- L515: `syn_zip64` (c_function_definition)
+- L545: `TEST` (c_function_definition)
+- L610: `TEST` (c_function_definition)
+- L652: `TEST` (c_function_definition)
+- L739: `TEST` (c_function_definition)
+- L797: `lcg` (c_function_definition)
+- L803: `TEST` (c_function_definition)
+- L840: `TEST` (c_function_definition)
 
 ### `livereload_test.c`
 Path: `test/unit/livereload_test.c`

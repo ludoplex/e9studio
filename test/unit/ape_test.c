@@ -462,6 +462,7 @@ TEST(ape, zip_is_located_and_listed)
     size_t end = syn_zip(0x5000, ".cosmo/VERSION", 0, false);
     ASSERT_EQ(0, e9_ape_parse(syn, end, &info));
     EXPECT_EQ(0x5000, info.zipos_start);
+    EXPECT_TRUE(!info.zipos_incomplete);
     EXPECT_EQ(end, info.zipos_end);
     EXPECT_EQ(1, info.zipos_num_entries);
 
@@ -489,15 +490,29 @@ TEST(ape, zip_is_located_and_listed)
     wr16(syn + 0x5000 + 33 + 28, 0xffff);
     ASSERT_EQ(0, e9_ape_parse(syn, end, &info));
     EXPECT_TRUE(e9_ape_zipos_list(syn, end, &info, &count) == NULL);
+    /* the directory declares one record and holds none that is complete: fail closed */
+    EXPECT_TRUE(info.zipos_incomplete);
+    EXPECT_EQ(SYN_SEG_ARM + SYN_SEG_LEN, info.zipos_start);
+
+    /* a 32-bit offset that does not lead to a local file header: fail closed */
+    syn_fat("jartsr='");
+    end = syn_zip(0x5100, "abc", 0, false);
+    memset(syn + 0x5100, 0, 4);
+    ASSERT_EQ(0, e9_ape_parse(syn, end, &info));
+    EXPECT_TRUE(info.zipos_incomplete);
+    EXPECT_EQ(SYN_SEG_ARM + SYN_SEG_LEN, info.zipos_start);
+    static const uint8_t four[4] = {9, 9, 9, 9};
+    EXPECT_EQ(-1, e9_ape_patch_offset(syn, end, &info, 0x5100, four, 4));
 }
 
 /*
  * Write a one-entry ZIP at `at` whose central directory record uses the
  * ZIP64 form: the 32-bit sizes and local header offset hold 0xFFFFFFFF and
  * the real values are in the ZIP64 extra field. `extra_len` is the length
- * that the extra field declares for its data (24 when it is complete).
+ * that the extra field declares for its data (24 when it is complete), and
+ * `stored_local` is the local header offset that the field carries.
  */
-static size_t syn_zip64(size_t at, const char *name, uint16_t extra_len)
+static size_t syn_zip64(size_t at, const char *name, uint16_t extra_len, uint64_t stored_local)
 {
     size_t n = strlen(name), pos = at;
     memcpy(syn + pos, "PK\003\004", 4);              /* local file header */
@@ -517,7 +532,7 @@ static size_t syn_zip64(size_t at, const char *name, uint16_t extra_len)
     wr16(x + 2, extra_len);
     wr64(x + 4, 0x123456789ull);                     /* uncompressed size */
     wr64(x + 12, 0x23456789aull);                    /* compressed size */
-    wr64(x + 20, at);                                /* local header offset */
+    wr64(x + 20, stored_local);                           /* local header offset */
     pos += 46 + n + 4 + 24;
     memcpy(syn + pos, "PK\005\006", 4);              /* end of central directory */
     wr16(syn + pos + 8, 1);
@@ -531,43 +546,65 @@ TEST(ape, zip64_record_gives_the_real_local_header_offset)
 {
     E9_APEInfo info;
     static const uint8_t four[4] = {1, 2, 3, 4};
+    const off_t images = SYN_SEG_ARM + SYN_SEG_LEN;   /* end of the last program image */
 
     syn_fat("jartsr='");
-    size_t end = syn_zip64(0x5000, "big.bin", 24);
+    size_t end = syn_zip64(0x5100, "big.bin", 24, 0x5100);
     ASSERT_EQ(0, e9_ape_parse(syn, end, &info));
     /* the protected range starts at the local header, not at the directory */
-    EXPECT_EQ(0x5000, info.zipos_start);
-    EXPECT_TRUE(info.zipos_central_dir > 0x5000);
-    EXPECT_EQ(-1, e9_ape_patch_offset(syn, end, &info, 0x5000, four, 4));
-    EXPECT_EQ(-1, e9_ape_patch_offset(syn, end, &info, 0x5000 + 30, four, 4));
+    EXPECT_TRUE(!info.zipos_incomplete);
+    EXPECT_EQ(0x5100, info.zipos_start);
+    EXPECT_TRUE(info.zipos_central_dir > 0x5100);
+    EXPECT_EQ(-1, e9_ape_patch_offset(syn, end, &info, 0x5100, four, 4));
+    EXPECT_EQ(-1, e9_ape_patch_offset(syn, end, &info, 0x5100 + 30, four, 4));
+    /* with a complete ZIP, the gap between the images and the ZIP is not protected */
+    EXPECT_EQ(0, e9_ape_patch_offset(syn, end, &info, 0x5080, four, 4));
 
     size_t count = 0;
     E9_ZipOSEntry *list = e9_ape_zipos_list(syn, end, &info, &count);
     ASSERT_TRUE(list != NULL);
     ASSERT_EQ(1, count);
     EXPECT_STREQ("big.bin", list[0].name);
-    EXPECT_EQ(0x5000, list[0].local_header_offset);
+    EXPECT_EQ(0x5100, list[0].local_header_offset);
     EXPECT_EQ(0x123456789ull, list[0].uncompressed_size);
     EXPECT_EQ(0x23456789aull, list[0].compressed_size);
     e9_ape_zipos_free_list(list, count);
 
-    /* a ZIP64 field that declares more data than the record's extra area holds is not read */
+    /* an offset above 32 bits is kept whole; this file cannot hold that header,
+     * so the directory is incomplete and the range falls back to the images' end */
     syn_fat("jartsr='");
-    end = syn_zip64(0x5000, "big.bin", 200);
+    end = syn_zip64(0x5100, "big.bin", 24, 0x100005100ull);
     ASSERT_EQ(0, e9_ape_parse(syn, end, &info));
-    EXPECT_EQ(info.zipos_central_dir, info.zipos_start);
+    EXPECT_TRUE(info.zipos_incomplete);
+    EXPECT_EQ(images, info.zipos_start);
     list = e9_ape_zipos_list(syn, end, &info, &count);
     ASSERT_TRUE(list != NULL);
-    EXPECT_EQ(0xffffffffu, list[0].local_header_offset);
+    EXPECT_TRUE(list[0].local_header_offset == 0x100005100ull);
     e9_ape_zipos_free_list(list, count);
 
-    /* a ZIP64 field with room for the two sizes only: the offset stays unknown */
-    syn_fat("jartsr='");
-    end = syn_zip64(0x5000, "big.bin", 16);
-    ASSERT_EQ(0, e9_ape_parse(syn, end, &info));
-    EXPECT_EQ(info.zipos_central_dir, info.zipos_start);
+    /* fail closed: a ZIP64 field that declares more data than the record holds (200),
+     * or that has room for the two sizes only (16), leaves the offset unknown */
+    static const uint16_t bad[2] = {200, 16};
+    for (int k = 0; k < 2; k++)
+    {
+        syn_fat("jartsr='");
+        end = syn_zip64(0x5100, "big.bin", bad[k], 0x5100);
+        ASSERT_EQ(0, e9_ape_parse(syn, end, &info));
+        EXPECT_TRUE(info.zipos_incomplete);
+        EXPECT_EQ(images, info.zipos_start);
+        /* the entry's header and data, and the gap before them, are protected */
+        EXPECT_EQ(-1, e9_ape_patch_offset(syn, end, &info, 0x5100, four, 4));
+        EXPECT_EQ(-1, e9_ape_patch_offset(syn, end, &info, 0x5100 + 30, four, 4));
+        EXPECT_EQ(-1, e9_ape_patch_offset(syn, end, &info, 0x5080, four, 4));
+        /* program code stays patchable */
+        EXPECT_EQ(0, e9_ape_patch_offset(syn, end, &info, SYN_SEG_ARM + 0x100, four, 4));
+        EXPECT_EQ(0, e9_ape_patch_vaddr(syn, end, &info, E9_APE_ARCH_AMD64, 0x400100, four, 4));
+        list = e9_ape_zipos_list(syn, end, &info, &count);
+        ASSERT_TRUE(list != NULL);
+        EXPECT_TRUE(list[0].local_header_offset == 0xffffffffull);
+        e9_ape_zipos_free_list(list, count);
+    }
 }
-
 /* ── patching ────────────────────────────────────────────────────────── */
 
 TEST(ape, patch_checks_ranges_and_the_zip)
@@ -685,6 +722,7 @@ TEST(ape, real_file_has_every_view)
 
     /* the ZIP ends the file and its directory can be listed */
     ASSERT_TRUE(info.zipos_end > 0);
+    EXPECT_TRUE(!info.zipos_incomplete);
     EXPECT_EQ(size, info.zipos_end);
     size_t count = 0;
     E9_ZipOSEntry *list = e9_ape_zipos_list(data, size, &info, &count);

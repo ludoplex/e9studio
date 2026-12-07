@@ -1,29 +1,27 @@
 # E9APE Schema - APE Binary Format Structures
 # ═══════════════════════════════════════════════════════════════════════
 #
-# Based on RE analysis of actual APE binary (cosmocc output)
-# Analysis date: 2026-02-28
+# Follows the APE specification (ape/specification.md in jart/cosmopolitan).
+# Layout measured on cosmocc 4.0.2 output (hello world, 409412 bytes), 2026-12-07.
 #
 # ╔══════════════════════════════════════════════════════════════════╗
-# ║ KEY FINDING: APE has NO x86-64 ELF header embedded!              ║
-# ║                                                                   ║
-# ║ Actual structure (from RE of hello.ape):                         ║
-# ║   0x00000 - MZ header + shell script bootstrap (heredoc trick)   ║
-# ║   0x10A58 - PE header (e_lfanew points here)                     ║
-# ║   0x11000 - .text section (shared code)                          ║
-# ║   0x2F000 - .rdata section                                       ║
-# ║   0x35000 - .data section                                        ║
-# ║   0x3C000 - ARM64 ELF (for aarch64, NOT x86-64!)                 ║
-# ║   EOF-256 - ZipOS (PK signatures, .cosmo, .symtab.*)             ║
-# ║                                                                   ║
-# ║ On Linux x86-64:                                                  ║
-# ║   - Kernel sees "#!/" shell script header                        ║
-# ║   - Shell executes bootstrap which:                               ║
-# ║     a) Uses `ape` loader if available                            ║
-# ║     b) Or extracts loader to $TMPDIR/.ape-1.10                   ║
-# ║     c) Or --assimilate writes ELF header in-place                ║
-# ║                                                                   ║
-# ║ For patching: Use PE sections as ground truth for file offsets.  ║
+# ║ An APE holds one ELF header for each CPU architecture. A header  ║
+# ║ is not at a fixed offset: it is the body of a shell statement    ║
+# ║ printf '\177ELF...' (ASCII and octal escapes) in the first 8192  ║
+# ║ bytes. e_machine says which architecture it belongs to.          ║
+# ║                                                                  ║
+# ║   0x00000 - "MZqFpD='" + MZ stub + shell script                  ║
+# ║   0x0038D - printf: x86-64 ELF header (e_phoff 0xB48)            ║
+# ║   0x004AA - printf: AArch64 ELF header (e_phoff 0xEA8)           ║
+# ║   0x00C98 - x86-64 Mach-O header (dd bs=1 skip=3224 count=528)   ║
+# ║   0x10000 - x86-64 PT_LOAD R+X, vaddr 0x400000                   ║
+# ║   0x10A58 - PE header, ImageBase 0x3F0000 (.text RVA 0x11000)    ║
+# ║   0x3C000 - AArch64 PT_LOAD R+X, vaddr 0x800000000               ║
+# ║   0x63E60 - ZipOS central directory                              ║
+# ║                                                                  ║
+# ║ For patching: translate a run-time address through the PT_LOAD   ║
+# ║ entries of the running architecture, or a PE RVA through the PE  ║
+# ║ section table. Both name the same x86-64 file bytes.             ║
 # ╚══════════════════════════════════════════════════════════════════╝
 
 # ── PE File Header (COFF) ─────────────────────────────────────────────
@@ -102,7 +100,7 @@ type E9ShellBootstrap {
 }
 
 # ── Embedded Architecture ─────────────────────────────────────────────
-# APE can contain multiple arch binaries (x86-64 uses PE, ARM64 has ELF)
+# APE can contain multiple arch binaries (each has an ELF header; x86-64 also has PE and Mach-O)
 
 type E9EmbeddedArch {
     arch_name: string[16]           # "x86_64", "aarch64"
@@ -129,7 +127,7 @@ type E9ApeInfo {
     shell_start: i64                # After heredoc open
     shell_end: i64                  # Before binary code
 
-    # PE structure (PRIMARY for x86-64 patching!)
+    # PE structure (the Windows view of the x86-64 code)
     pe_machine: u16                 # 0x8664
     pe_num_sections: u16            # Typically 3
     pe_entry_rva: u32               # Entry point RVA
@@ -150,13 +148,13 @@ type E9ApeInfo {
 
     # Embedded architectures
     num_embedded_archs: u32
-    arm64_elf_offset: i64           # 0 if not present (e.g., 0x3C000)
+    arm64_elf_offset: i64           # First AArch64 PT_LOAD offset; 0 if not present (e.g., 0x3C000)
     arm64_elf_size: u64
 
-    # NOTE: x86-64 has NO separate ELF! Uses PE sections directly.
-    # ELF header only exists after --assimilate
-    x86_has_elf: i32 [default: 0]   # 0 for normal APE
-    x86_elf_offset: i64             # Only valid if assimilated
+    # Each architecture has an ELF header, written as printf octal text in the first 8192 bytes.
+    # --assimilate copies the header for the running architecture to offset 0.
+    x86_has_elf: i32 [default: 0]   # 1 when the x86-64 header (e_machine 62) was decoded
+    x86_elf_offset: i64             # File offset of that header's text; 0 if assimilated
 
     # ZipOS
     zipos_start: i64                # First PK signature

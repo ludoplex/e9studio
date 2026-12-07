@@ -85,7 +85,7 @@ gen/
 └── domain/               # Generated types (DO NOT HAND-EDIT)
 
 src/e9patch/
-├── e9ape.c,h             # APE patching (PE-based) - PURE C
+├── e9ape.c,h             # APE parsing and patching (ELF + PE views) - PURE C
 ├── e9livereload.c,h      # Live reload integration - PURE C
 ├── e9procmem.c,h         # Cross-platform process memory - PURE C
 ├── wasm/                 # Binaryen WASM integration
@@ -118,7 +118,7 @@ E9_{TYPE}_{VALUE}        # Enums
 
 - Return `0` on success, `-1` on error
 - Use `e9_livereload_get_error()` for error strings
-- PE sections are ground truth for APE (no x86-64 ELF!)
+- An APE has one ELF header per architecture, written as `printf '...'` octal text in the first 8192 bytes; use `e9_ape_vaddr_to_offset()` for run-time addresses and `e9_ape_rva_to_offset()` for PE RVAs
 - ZipOS contains embedded assets (e.g., `/zip/.cosmo/VERSION`, `binaryen.wasm`)
 - OS-specific behaviour: `if (IsWindows()) ...` at run time, not `#ifdef _WIN32`
 
@@ -133,7 +133,7 @@ stat() poll → compiler (posix_spawnp, no shell) → Binaryen Diff → APE Patc
 Key files:
 - `src/e9patch/e9livereload.h` - Live reload API
 - `src/e9patch/e9livereload.c` - Integration layer
-- `src/e9patch/e9ape.h` - APE patching (PE-based)
+- `src/e9patch/e9ape.h` - APE parsing and patching (ELF + PE views)
 - `src/e9patch/wasm/e9binaryen.h` - Object diff via Binaryen
 - `specs/e9livereload.schema` - Protocol spec
 

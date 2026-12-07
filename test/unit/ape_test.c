@@ -30,6 +30,7 @@
 
 #include <fcntl.h>
 #include <stdint.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -605,6 +606,127 @@ TEST(ape, zip64_record_gives_the_real_local_header_offset)
         e9_ape_zipos_free_list(list, count);
     }
 }
+/* ── a file above 4 GiB (sparse mapping; only a few pages are touched) ── */
+
+#define BIG_SIZE   (0x100000000ull + 0x2000)
+#define BIG_CD_AT  0x100000200ull
+
+static uint8_t *big_map(void)
+{
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+#endif
+    uint8_t *f = mmap(NULL, (size_t)BIG_SIZE, PROT_READ | PROT_WRITE, flags, -1, 0);
+    if (f == MAP_FAILED) return NULL;
+    syn_fat("jartsr='");
+    memcpy(f, syn, sizeof(syn));
+    return f;
+}
+
+/*
+ * Write a one-entry ZIP in ZIP64 form: local file header at `local_at`,
+ * central directory at BIG_CD_AT followed by the ZIP64 end record, its
+ * locator and the 32-bit end record with sentinels. The record's ZIP64
+ * field holds the offset only and declares `zip64_len` data bytes (8 when
+ * complete). Returns the file size.
+ */
+static uint64_t big_zip(uint8_t *f, uint64_t local_at, uint16_t zip64_len)
+{
+    memcpy(f + local_at, "PK\003\004", 4);
+    wr16(f + local_at + 26, 1);
+    f[local_at + 30] = 'a';
+
+    uint8_t *r = f + BIG_CD_AT;
+    memcpy(r, "PK\001\002", 4);
+    wr16(r + 28, 1);                 /* name length */
+    wr16(r + 30, 4 + 8);             /* extra field length */
+    wr32(r + 42, 0xffffffffu);       /* local header offset: see ZIP64 */
+    r[46] = 'a';
+    wr16(r + 47, 0x0001);
+    wr16(r + 49, zip64_len);
+    wr64(r + 51, local_at);
+
+    uint64_t end64 = BIG_CD_AT + 46 + 1 + 12;
+    uint8_t *z = f + end64;
+    memcpy(z, "PK\006\006", 4);      /* ZIP64 end of central directory */
+    wr64(z + 4, 44);
+    wr64(z + 24, 1);
+    wr64(z + 32, 1);
+    wr64(z + 40, end64 - BIG_CD_AT);
+    wr64(z + 48, BIG_CD_AT);
+    z += 56;
+    memcpy(z, "PK\006\007", 4);      /* ZIP64 locator */
+    wr64(z + 8, end64);
+    wr32(z + 16, 1);
+    z += 20;
+    memcpy(z, "PK\005\006", 4);      /* 32-bit end record: every value is a sentinel */
+    wr16(z + 8, 0xffff);
+    wr16(z + 10, 0xffff);
+    wr32(z + 12, 0xffffffffu);
+    wr32(z + 16, 0xffffffffu);
+    return end64 + 56 + 20 + 22;
+}
+
+TEST(ape, zip_above_4gib_is_resolved_through_its_zip64_records)
+{
+#if SIZE_MAX < 0x200000000ull
+    SKIP_TEST("needs a 64-bit address space");
+#else
+    static const uint8_t four[4] = {1, 2, 3, 4};
+    const uint64_t at = 0x100000100ull;
+    uint8_t *f = big_map();
+    if (!f) SKIP_TEST("cannot map a sparse 4 GiB buffer on this host");
+    size_t end = (size_t)big_zip(f, at, 8);
+
+    E9_APEInfo info;
+    ASSERT_EQ(0, e9_ape_parse(f, end, &info));
+    EXPECT_TRUE(!info.zipos_incomplete);
+    EXPECT_EQ(1, info.zipos_num_entries);
+    EXPECT_TRUE((uint64_t)info.zipos_central_dir == BIG_CD_AT);
+    EXPECT_TRUE((uint64_t)info.zipos_start == at);
+    EXPECT_TRUE((uint64_t)info.zipos_end == end);
+    EXPECT_EQ(-1, e9_ape_patch_offset(f, end, &info, (off_t)at, four, 4));
+    EXPECT_EQ(0, e9_ape_patch_offset(f, end, &info, (off_t)(at - 0x80), four, 4));
+
+    size_t count = 0;
+    E9_ZipOSEntry *list = e9_ape_zipos_list(f, end, &info, &count);
+    ASSERT_TRUE(list != NULL);
+    ASSERT_EQ(1, count);
+    EXPECT_TRUE(list[0].local_header_offset == at);
+    e9_ape_zipos_free_list(list, count);
+    munmap(f, (size_t)BIG_SIZE);
+#endif
+}
+
+TEST(ape, sentinel_offset_is_never_followed)
+{
+#if SIZE_MAX < 0x200000000ull
+    SKIP_TEST("needs a 64-bit address space");
+#else
+    /*
+     * The entry's local header is at 0x5100, but its record carries the
+     * sentinel and a ZIP64 field that is cut short, so the offset is
+     * unknown. Bytes that look like a local file header sit exactly at
+     * offset 0xFFFFFFFF. The sentinel must not be read as that offset:
+     * the ZIP is incomplete and the range starts after the program images.
+     */
+    static const uint8_t four[4] = {1, 2, 3, 4};
+    uint8_t *f = big_map();
+    if (!f) SKIP_TEST("cannot map a sparse 4 GiB buffer on this host");
+    size_t end = (size_t)big_zip(f, 0x5100, 4);
+    memcpy(f + 0xffffffffull, "PK\003\004", 4);
+
+    E9_APEInfo info;
+    ASSERT_EQ(0, e9_ape_parse(f, end, &info));
+    EXPECT_TRUE(info.zipos_incomplete);
+    EXPECT_EQ(SYN_SEG_ARM + SYN_SEG_LEN, info.zipos_start);
+    EXPECT_EQ(-1, e9_ape_patch_offset(f, end, &info, 0x5100, four, 4));
+    EXPECT_EQ(0, e9_ape_patch_offset(f, end, &info, SYN_SEG_ARM + 0x100, four, 4));
+    munmap(f, (size_t)BIG_SIZE);
+#endif
+}
+
 /* ── patching ────────────────────────────────────────────────────────── */
 
 TEST(ape, patch_checks_ranges_and_the_zip)

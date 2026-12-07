@@ -479,6 +479,7 @@ typedef struct {
     uint64_t compressed;
     uint64_t uncompressed;
     uint64_t local;
+    bool     local_known;   /* false: the 32-bit field is the sentinel and no ZIP64 value replaced it */
 } CdirEntry;
 
 /*
@@ -487,13 +488,15 @@ typedef struct {
  * has its real value in the ZIP64 extra field, which stores only the
  * values that overflowed, in this order: uncompressed size, compressed
  * size, local header offset. A value whose ZIP64 field is missing stays
- * 0xFFFFFFFF.
+ * 0xFFFFFFFF, and for the offset local_known is then false: 0xFFFFFFFF is
+ * a marker, never an offset to follow.
  */
 static void cdir_entry(const uint8_t *r, CdirEntry *e)
 {
     e->compressed = rd32(r + 20);
     e->uncompressed = rd32(r + 24);
     e->local = rd32(r + 42);
+    e->local_known = (e->local != ZIP32_SENTINEL);
 
     const uint8_t *x = r + ZIP_CENTRAL_SIZE + rd16(r + 28);
     size_t left = rd16(r + 30);
@@ -520,7 +523,10 @@ static void cdir_entry(const uint8_t *r, CdirEntry *e)
                 len -= 8;
             }
             if (e->local == ZIP32_SENTINEL && len >= 8)
+            {
                 e->local = rd64(x);
+                e->local_known = true;
+            }
             return;
         }
         x += len;
@@ -602,7 +608,7 @@ static void parse_zipos(const uint8_t *data, size_t size, E9_APEInfo *info)
             CdirEntry e;
             cdir_entry(data + pos, &e);
             seen++;
-            if (e.local < cd_off && in_file(size, e.local, 4) &&
+            if (e.local_known && e.local < cd_off && in_file(size, e.local, 4) &&
                 memcmp(data + e.local, ZIP_LOCAL_MAGIC, 4) == 0)
             {
                 if (e.local < start)

@@ -157,8 +157,10 @@ type E9ApeInfo {
     x86_elf_offset: i64             # File offset of that header's text; 0 if assimilated
 
     # ZipOS
-    zipos_start: i64                # First PK signature
+    zipos_start: i64                # Start of the protected ZIP range (see zipos_incomplete)
+    zipos_incomplete: i32 [default: 0]  # 1: a directory record did not resolve; zipos_start is the end of the program images
     zipos_central_dir: i64
+    zipos_central_dir_size: u64
     zipos_end: i64                  # End of file usually
     zipos_num_entries: u32
 
@@ -171,7 +173,7 @@ type E9ApeInfo {
 
 type E9ZipOSEntry {
     name: string[256]
-    local_header_offset: i64
+    local_header_offset: u64        # ZIP64 value kept whole
     compressed_size: u64
     uncompressed_size: u64
     compression: u16                # 0=stored, 8=deflate

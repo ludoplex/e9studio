@@ -156,7 +156,10 @@ typedef struct {
     size_t     macho_size;
 
     /* ZipOS */
-    off_t      zipos_start;        /* lowest local file header; 0 when there is no ZIP */
+    off_t      zipos_start;        /* start of the protected ZIP range (see zipos_incomplete) */
+    bool       zipos_incomplete;   /* a directory record could not be resolved to a local file
+                                      header; zipos_start is then the end of the program
+                                      images, so everything after them is protected */
     off_t      zipos_central_dir;
     size_t     zipos_central_dir_size;
     off_t      zipos_end;          /* one past the end-of-central-directory record */
@@ -171,9 +174,9 @@ typedef struct {
  */
 typedef struct {
     char *name;
-    off_t local_header_offset;
-    size_t compressed_size;
-    size_t uncompressed_size;
+    uint64_t local_header_offset;   /* 64-bit on every target: ZIP64 values are kept whole */
+    uint64_t compressed_size;
+    uint64_t uncompressed_size;
     uint16_t compression;
     uint32_t crc32;
     bool is_directory;

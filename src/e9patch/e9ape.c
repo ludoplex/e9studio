@@ -84,6 +84,8 @@
 #define ZIP_CENTRAL_SIZE    46
 #define ZIP64_LOCATOR_SIZE  20
 #define ZIP64_END_SIZE      56
+#define ZIP64_EXTRA_ID      0x0001      /* "ZIP64 extended information" extra field */
+#define ZIP32_SENTINEL      0xFFFFFFFFu /* "the real value is in the ZIP64 extra field" */
 
 /* ═══════════════════════════════════════════════════════════════════════
  * Checked little-endian access
@@ -472,6 +474,90 @@ static size_t cdir_record_len(const uint8_t *data, uint64_t pos, uint64_t end)
     return len;
 }
 
+/* Sizes and local header offset of one central directory record */
+typedef struct {
+    uint64_t compressed;
+    uint64_t uncompressed;
+    uint64_t local;
+    bool     local_known;   /* false: the 32-bit field is the sentinel and no ZIP64 value replaced it */
+} CdirEntry;
+
+/*
+ * Read the sizes and the local header offset of the complete record `r`
+ * (cdir_record_len() accepted it). A 32-bit field that holds 0xFFFFFFFF
+ * has its real value in the ZIP64 extra field, which stores only the
+ * values that overflowed, in this order: uncompressed size, compressed
+ * size, local header offset. A value whose ZIP64 field is missing stays
+ * 0xFFFFFFFF, and for the offset local_known is then false: 0xFFFFFFFF is
+ * a marker, never an offset to follow.
+ */
+static void cdir_entry(const uint8_t *r, CdirEntry *e)
+{
+    e->compressed = rd32(r + 20);
+    e->uncompressed = rd32(r + 24);
+    e->local = rd32(r + 42);
+    e->local_known = (e->local != ZIP32_SENTINEL);
+
+    const uint8_t *x = r + ZIP_CENTRAL_SIZE + rd16(r + 28);
+    size_t left = rd16(r + 30);
+    while (left >= 4)
+    {
+        uint16_t id = rd16(x);
+        size_t len = rd16(x + 2);
+        x += 4;
+        left -= 4;
+        if (len > left)
+            return;
+        if (id == ZIP64_EXTRA_ID)
+        {
+            if (e->uncompressed == ZIP32_SENTINEL && len >= 8)
+            {
+                e->uncompressed = rd64(x);
+                x += 8;
+                len -= 8;
+            }
+            if (e->compressed == ZIP32_SENTINEL && len >= 8)
+            {
+                e->compressed = rd64(x);
+                x += 8;
+                len -= 8;
+            }
+            if (e->local == ZIP32_SENTINEL && len >= 8)
+            {
+                e->local = rd64(x);
+                e->local_known = true;
+            }
+            return;
+        }
+        x += len;
+        left -= len;
+    }
+}
+
+/* End of the highest file range below `limit` that a program image owns */
+static uint64_t images_end(const E9_APEInfo *info, uint64_t limit)
+{
+    uint64_t end = 0;
+
+    for (int a = 0; a < E9_APE_ARCH_COUNT; a++)
+    {
+        const E9_APEElf *elf = &info->elf[a];
+        for (size_t i = 0; elf->present && i < elf->num_segments; i++)
+        {
+            uint64_t e = elf->segments[i].offset + elf->segments[i].filesz;
+            if (e <= limit && e > end)
+                end = e;
+        }
+    }
+    for (uint16_t i = 0; info->has_pe && i < info->pe_num_sections; i++)
+    {
+        uint64_t e = (uint64_t)info->sections[i].raw_offset + info->sections[i].raw_size;
+        if (e <= limit && e > end)
+            end = e;
+    }
+    return end;
+}
+
 /*
  * Find the ZIP that ZipOS reads: the last end-of-central-directory record
  * in the file, with its ZIP64 form when a ZIP64 locator precedes it.
@@ -515,13 +601,41 @@ static void parse_zipos(const uint8_t *data, size_t size, E9_APEInfo *info)
         uint64_t start = cd_off;
         uint64_t pos = cd_off;
         uint64_t cd_end = cd_off + cd_size;
+        uint64_t seen = 0;
+        bool incomplete = false;
         for (size_t len; (len = cdir_record_len(data, pos, cd_end)) != 0; pos += len)
         {
-            uint64_t local = rd32(data + pos + 42);
-            if (local < start && in_file(size, local, 4) &&
-                memcmp(data + local, ZIP_LOCAL_MAGIC, 4) == 0)
-                start = local;
+            CdirEntry e;
+            cdir_entry(data + pos, &e);
+            seen++;
+            if (e.local_known && e.local < cd_off && in_file(size, e.local, 4) &&
+                memcmp(data + e.local, ZIP_LOCAL_MAGIC, 4) == 0)
+            {
+                if (e.local < start)
+                    start = e.local;
+            }
+            else
+            {
+                incomplete = true;
+            }
         }
+        if (seen != entries)
+            incomplete = true;
+
+        /*
+         * Fail closed. When a record does not lead to a local file header
+         * (an offset that is unknown, outside the file, or not a header) or
+         * the directory holds fewer records than it declares, the true start
+         * of the ZIP is not known. Protect everything after the program
+         * images, which is the only place ZIP content can be.
+         */
+        if (incomplete)
+        {
+            uint64_t images = images_end(info, cd_off);
+            if (images < start)
+                start = images;
+        }
+        info->zipos_incomplete = incomplete;
 
         info->zipos_start = (off_t)start;
         info->zipos_central_dir = (off_t)cd_off;
@@ -789,9 +903,11 @@ E9_ZipOSEntry *e9_ape_zipos_list(const uint8_t *data, size_t size,
 
         entries[i].compression = rd16(r + 10);
         entries[i].crc32 = rd32(r + 16);
-        entries[i].compressed_size = rd32(r + 20);
-        entries[i].uncompressed_size = rd32(r + 24);
-        entries[i].local_header_offset = (off_t)rd32(r + 42);
+        CdirEntry e;
+        cdir_entry(r, &e);
+        entries[i].compressed_size = e.compressed;
+        entries[i].uncompressed_size = e.uncompressed;
+        entries[i].local_header_offset = e.local;
         entries[i].name = (char *)malloc((size_t)name_len + 1);
         if (entries[i].name == NULL)
         {
@@ -935,10 +1051,11 @@ void e9_ape_dump_info(const E9_APEInfo *info, FILE *out)
         fprintf(out, "  Mach-O x86-64 header: none\n");
 
     if (info->zipos_end > 0)
-        fprintf(out, "  ZipOS: start=0x%llx directory=0x%llx end=0x%llx entries=%u\n",
+        fprintf(out, "  ZipOS: start=0x%llx directory=0x%llx end=0x%llx entries=%u%s\n",
                 (unsigned long long)info->zipos_start,
                 (unsigned long long)info->zipos_central_dir,
-                (unsigned long long)info->zipos_end, info->zipos_num_entries);
+                (unsigned long long)info->zipos_end, info->zipos_num_entries,
+                info->zipos_incomplete ? " (directory incomplete: range starts after the program images)" : "");
     else
         fprintf(out, "  ZipOS: none\n");
 }

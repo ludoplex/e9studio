@@ -110,7 +110,7 @@ jobs:
           name: e9studio-ape
 
       - name: Upload release asset
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v3
         with:
           files: e9studio.com
         env:

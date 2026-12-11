@@ -140,7 +140,7 @@ IR-BASED (Ring 0 Dogfooded):
 +=== RING 2: External Toolchains ==========================================+
 |                                                                            |
 | COMPILER NOTES:                                                            |
-|   cosmocc bundles GCC 14.1.0 (default) + Clang 19 (-mclang flag)          |
+|   cosmocc bundles GCC 16.2.0 (default) + Clang 23 (-mclang flag)          |
 |   Clang mode compiles C++ 3x faster                                        |
 |                                                                            |
 | ALTERNATIVE FRONTENDS (outputs committed, NOT required for build):         |
@@ -548,7 +548,7 @@ int c11_parser_init(C11ParseContext *ctx, int c_standard) {
 
 **Tool Status:**
 - ✅ **Binaryen** - OK via ludoplex/binaryen (.com + .wasm, embeddable in ZipOS)
-- ✅ **Clang** - OK, cosmocc bundles Clang 19 (`-mclang` for 3x faster C++ compile)
+- ✅ **Clang** - OK, cosmocc bundles Clang 23 (`-mclang` for 3x faster C++ compile)
 - ❌ ~~TinyCC~~ - BANNED, incompatible with Cosmopolitan (relocation errors)
 - ⚠️ ~~libclang~~ - Avoid, programmatic AST access has relocation issues (note: libclang ≠ clang)
 

@@ -9,13 +9,13 @@ runtime dependency to maintain.
 ## Toolchain
 
 The toolchain version and its sha256 are pinned in
-[`tool/cosmocc.mk`](../tool/cosmocc.mk) (cosmocc 4.0.2, the
-`cosmocc-4.0.2.zip` release asset of
-<https://github.com/jart/cosmopolitan/releases/tag/4.0.2>).
+[`tool/cosmocc.mk`](../tool/cosmocc.mk) (cosmocc 5.0.0, the
+`cosmocc-5.0.0.zip` release asset of
+<https://github.com/jart/cosmopolitan/releases/tag/5.0.0>).
 
 ```sh
-make -f Makefile.e9studio toolchain            # download, verify sha256, unpack to .cosmocc/4.0.2
-make -f Makefile.e9studio COSMOCC=/path/to/cosmocc-4.0.2 all   # or reuse an unpacked copy
+make -f Makefile.e9studio toolchain            # download, verify sha256, unpack to .cosmocc/5.0.0
+make -f Makefile.e9studio COSMOCC=/path/to/cosmocc-5.0.0 all   # or reuse an unpacked copy
 ```
 
 `tool/fetch-cosmocc.sh` refuses to unpack an archive whose sha256 does not

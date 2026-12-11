@@ -32,18 +32,18 @@
  *   ZipOS          An ordinary ZIP central directory at the end of the
  *                  file. This is not part of the APE specification.
  *
- * A layout measured on cosmocc 4.0.2 output (hello world, 409412 bytes):
+ * A layout measured on cosmocc 5.0.0 output (hello world, 542089 bytes):
  *
  *   0x00000  "MZqFpD='" + MZ stub + shell script
  *   0x0038d  printf '...'  x86-64 ELF header (e_machine 62, e_phoff 0xb48)
  *   0x004aa  printf '...'  AArch64 ELF header (e_machine 183, e_phoff 0xea8)
  *   0x00c98  x86-64 Mach-O header (dd bs=1 skip=3224 count=528)
- *   0x10000  x86-64 PT_LOAD R+X, vaddr 0x400000
- *   0x10a58  PE header, ImageBase 0x3f0000; .text RVA 0x11000 at 0x11000
- *   0x3c000  AArch64 PT_LOAD R+X, vaddr 0x800000000
- *   0x63e60  ZIP central directory
+ *   0x10000  x86-64 PT_LOAD R+X, vaddr 0x4200000
+ *   0x10a90  PE header, ImageBase 0x41f0000; .text RVA 0x11000 at 0x11000
+ *   0x4c000  AArch64 PT_LOAD R+X, vaddr 0x800000000
+ *   0x844a5  ZIP central directory
  *
- * So one x86-64 code byte has two names, virtual address 0x401000 through
+ * So one x86-64 code byte has two names, virtual address 0x4201000 through
  * the ELF program headers and RVA 0x11000 through the PE section table,
  * and both give file offset 0x11000. AArch64 code has only the ELF name.
  *

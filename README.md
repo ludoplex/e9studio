@@ -41,7 +41,7 @@ built with the `cosmocc` toolchain, so one output file runs on Linux, macOS,
 Windows and the BSDs (x86-64 and AArch64). The toolchain version and its
 sha256 are pinned in [`tool/cosmocc.mk`](tool/cosmocc.mk).
 
-        $ make -f Makefile.e9studio toolchain   # once: fetch cosmocc 4.0.2, verify sha256
+        $ make -f Makefile.e9studio toolchain   # once: fetch cosmocc 5.0.0, verify sha256
         $ make -f Makefile.e9studio             # build/e9studio.com
         $ make -f Makefile.e9studio check       # unit tests, --self-test, vendor tests
 

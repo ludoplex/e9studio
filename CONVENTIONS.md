@@ -249,7 +249,7 @@ const char *path = "/lib/binaryen.wasm";
 ### APE (default)
 
 ```bash
-make -f Makefile.e9studio toolchain   # pinned cosmocc 4.0.2, sha256-verified
+make -f Makefile.e9studio toolchain   # pinned cosmocc 5.0.0, sha256-verified
 make -f Makefile.e9studio all check   # build/e9studio.com + tests
 ```
 

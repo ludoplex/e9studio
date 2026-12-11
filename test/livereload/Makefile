@@ -2,8 +2,8 @@
 #
 # Builds both native and APE versions for testing
 
-# Pinned toolchain (see tool/cosmocc.mk); override COSMOCC=/path/to/cosmocc-4.0.2
-COSMOCC_DIR ?= ../../.cosmocc/4.0.2
+# Pinned toolchain (see tool/cosmocc.mk); override COSMOCC=/path/to/cosmocc-5.0.0
+COSMOCC_DIR ?= ../../.cosmocc/5.0.0
 COSMOCC ?= $(COSMOCC_DIR)/bin/cosmocc
 
 CFLAGS = -O2 -g -Wall -Wextra -D_GNU_SOURCE -D_DARWIN_C_SOURCE

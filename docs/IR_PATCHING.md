@@ -445,24 +445,15 @@ ir-verify: ir-gen
     git diff --exit-code gen/parsing/ gen/behavior/
 ```
 
-### CI Integration
+### Checks Before You Push
 
-```yaml
-# .github/workflows/repo-ci.yml
-ir-parsing:
-  name: IR Parsing (Ring 0)
-  steps:
-    - uses: actions/checkout@v4
-    - name: Build generators
-      run: make tools
-    - name: Generate IR parsing code
-      run: make ir-gen
-    - name: Verify no drift
-      run: make ir-verify
-    - name: Build IR patching
-      run: make ir-patch
-    - name: Test AST diff
-      run: ./build/test_ast_diff
+No hosted CI runs. Run these on your own machine:
+
+```bash
+make tools               # Build generators
+make ir-gen ir-verify    # Generate IR parsing code, verify no drift
+make ir-patch            # Build IR patching
+./build/test_ast_diff    # Test AST diff
 ```
 
 ---

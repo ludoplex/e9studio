@@ -455,10 +455,10 @@ make e9studio       # Build livereload tool
 build/livereload    # APE binary, runs everywhere
 ```
 
-### CI Integration
+### Testing
 
-See `.github/workflows/repo-ci.yml`:
-- `e9studio` job builds and tests livereload
+No hosted CI runs. Run `make -f Makefile.e9studio check` before you push:
+- Builds and tests livereload
 - Integration test attaches to running process
 - Verifies patch application works
 

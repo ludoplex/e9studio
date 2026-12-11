@@ -47,7 +47,11 @@ sha256 are pinned in [`tool/cosmocc.mk`](tool/cosmocc.mk).
 
 See [`doc/cosmopolitan-port.md`](doc/cosmopolitan-port.md) for details, and
 [`FUNCTION_MANIFEST.md`](FUNCTION_MANIFEST.md) for the index of every named
-function (one `FUNCTION_SUBMANIFEST.md` per directory).
+function (one `FUNCTION_SUBMANIFEST.md` per directory). No hosted CI runs for
+this repository. Before you push, also run the native build and the manifest check:
+
+        $ make -f Makefile.e9studio CC=gcc AR=ar check
+        $ sh .github/ci-kit/drift-gate.sh -C . -g 'python3 .github/ci-kit/manifest-gen.py .'
 
 ### E9Patch and E9Tool (native, upstream)
 

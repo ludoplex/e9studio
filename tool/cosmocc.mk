@@ -8,15 +8,15 @@
 # per-OS build - that portability is the reason the project uses it.
 #
 # The sha256 below is of the release asset
-#   https://github.com/jart/cosmopolitan/releases/download/4.0.2/cosmocc-4.0.2.zip
-# (441763966 bytes), verified 2026-09-25.
+#   https://github.com/jart/cosmopolitan/releases/download/5.0.0/cosmocc-5.0.0.zip
+# (440852161 bytes), verified 2026-12-11.
 #
 #   make -f Makefile.e9studio toolchain          # fetch + verify + unpack
-#   make -f Makefile.e9studio COSMOCC=/opt/cosmocc-4.0.2   # use a copy you have
+#   make -f Makefile.e9studio COSMOCC=/opt/cosmocc-5.0.0   # use a copy you have
 #########################################################################
 
-COSMOCC_VERSION := 4.0.2
-COSMOCC_SHA256  := 85b8c37a406d862e656ad4ec14be9f6ce474c1b436b9615e91a55208aced3f44
+COSMOCC_VERSION := 5.0.0
+COSMOCC_SHA256  := a452a98100902479a8f36eda9c2b5f99556784127799609b01bb4cffc345efe0
 COSMOCC_URL     := https://github.com/jart/cosmopolitan/releases/download/$(COSMOCC_VERSION)/cosmocc-$(COSMOCC_VERSION).zip
 
 # Install location; override to reuse an existing unpacked toolchain.

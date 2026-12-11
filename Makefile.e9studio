@@ -9,7 +9,7 @@
 #   make -f Makefile.e9studio all        # build build/e9studio.com
 #   make -f Makefile.e9studio check      # unit tests + self-test (fails on error)
 #   make -f Makefile.e9studio clean
-#   make -f Makefile.e9studio COSMOCC=/path/to/cosmocc-4.0.2 all
+#   make -f Makefile.e9studio COSMOCC=/path/to/cosmocc-5.0.0 all
 #   make -f Makefile.e9studio native     # host cc build (no APE, no ZipOS)
 #########################################################################
 

@@ -13,7 +13,7 @@
 
 **You need to understand:**
 - APE polyglot structure (PE sections are ground truth, NOT ELF)
-- cosmocc toolchain (pinned in `tool/cosmocc.mk`: cosmocc 4.0.2, GCC 14.1.0 by default, Clang 19 via `-mclang`)
+- cosmocc toolchain (pinned in `tool/cosmocc.mk`: cosmocc 5.0.0, GCC 16.2.0 by default, Clang 23 via `-mclang`)
 - Run-time OS dispatch: cosmocc does not define `__linux__`, `__APPLE__` or `_WIN32`
 - ZipOS virtual filesystem (`/zip/` paths)
 
@@ -42,12 +42,12 @@ a spec-driven C code generation framework.
 ## Build and Test
 
 ```sh
-make -f Makefile.e9studio toolchain   # once: fetch + sha256-verify cosmocc 4.0.2
+make -f Makefile.e9studio toolchain   # once: fetch + sha256-verify cosmocc 5.0.0
 make -f Makefile.e9studio all         # build/e9studio.com
 make -f Makefile.e9studio check       # unit tests, --self-test, vendor tests
 ```
 
-Use `COSMOCC=/path/to/cosmocc-4.0.2` to reuse an unpacked toolchain.
+Use `COSMOCC=/path/to/cosmocc-5.0.0` to reuse an unpacked toolchain.
 
 ## Tool Compatibility
 

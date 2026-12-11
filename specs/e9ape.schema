@@ -2,7 +2,7 @@
 # ═══════════════════════════════════════════════════════════════════════
 #
 # Follows the APE specification (ape/specification.md in jart/cosmopolitan).
-# Layout measured on cosmocc 4.0.2 output (hello world, 409412 bytes), 2026-12-07.
+# Layout measured on cosmocc 5.0.0 output (hello world, 542089 bytes), 2026-12-11.
 #
 # ╔══════════════════════════════════════════════════════════════════╗
 # ║ An APE holds one ELF header for each CPU architecture. A header  ║
@@ -14,10 +14,10 @@
 # ║   0x0038D - printf: x86-64 ELF header (e_phoff 0xB48)            ║
 # ║   0x004AA - printf: AArch64 ELF header (e_phoff 0xEA8)           ║
 # ║   0x00C98 - x86-64 Mach-O header (dd bs=1 skip=3224 count=528)   ║
-# ║   0x10000 - x86-64 PT_LOAD R+X, vaddr 0x400000                   ║
-# ║   0x10A58 - PE header, ImageBase 0x3F0000 (.text RVA 0x11000)    ║
-# ║   0x3C000 - AArch64 PT_LOAD R+X, vaddr 0x800000000               ║
-# ║   0x63E60 - ZipOS central directory                              ║
+# ║   0x10000 - x86-64 PT_LOAD R+X, vaddr 0x4200000                  ║
+# ║   0x10A90 - PE header, ImageBase 0x41F0000 (.text RVA 0x11000)   ║
+# ║   0x4C000 - AArch64 PT_LOAD R+X, vaddr 0x800000000               ║
+# ║   0x844A5 - ZipOS central directory                              ║
 # ║                                                                  ║
 # ║ For patching: translate a run-time address through the PT_LOAD   ║
 # ║ entries of the running architecture, or a PE RVA through the PE  ║
@@ -48,7 +48,7 @@ type E9PeOptionalHeader64 {
     size_of_uninitialized_data: u32
     address_of_entry_point: u32     # RVA - add to image_base for VA
     base_of_code: u32
-    image_base: u64                 # e.g., 0x00400000
+    image_base: u64                 # e.g., 0x04200000
     section_alignment: u32
     file_alignment: u32
     major_os_version: u16
@@ -121,7 +121,7 @@ type E9ApeInfo {
 
     # MZ header
     mz_offset: i64                  # Always 0
-    pe_header_offset: i64           # From e_lfanew at 0x3C (e.g., 0x10A58)
+    pe_header_offset: i64           # From e_lfanew at 0x3C (e.g., 0x10A90)
 
     # Shell bootstrap
     shell_start: i64                # After heredoc open
@@ -148,7 +148,7 @@ type E9ApeInfo {
 
     # Embedded architectures
     num_embedded_archs: u32
-    arm64_elf_offset: i64           # First AArch64 PT_LOAD offset; 0 if not present (e.g., 0x3C000)
+    arm64_elf_offset: i64           # First AArch64 PT_LOAD offset; 0 if not present (e.g., 0x4C000)
     arm64_elf_size: u64
 
     # Each architecture has an ELF header, written as printf octal text in the first 8192 bytes.
